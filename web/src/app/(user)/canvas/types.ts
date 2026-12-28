@@ -47,6 +47,8 @@ export type CanvasArkAsset = {
 export type CanvasNodeMetadata = {
     content?: string;
     groupId?: string;
+    childIds?: string[];
+    memberIds?: string[];
     composerContent?: string;
     prompt?: string;
     excludeUpstreamText?: boolean;
@@ -101,6 +103,9 @@ export type CanvasNodeMetadata = {
     durationMs?: number;
     startedAt?: number;
     progress?: number;
+    /** 任务状态查询连续失败后停止轮询的标记；用户重试时据此恢复轮询而不是重新提交任务 */
+    taskPollFailed?: boolean;
+    taskPollError?: string;
     imageTaskId?: string;
     imageTaskResultId?: string;
     audioTaskId?: string;

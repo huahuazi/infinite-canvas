@@ -1,7 +1,7 @@
 "use client";
 
-import { CreativeWorkflowWorkspace } from "@/components/workflows/creative-workflow-workspace";
+import { WorkflowSuiteSwitcher } from "@/components/workflows/workflow-suite-switcher";
 
 export default function WorkflowsPage() {
-    return <CreativeWorkflowWorkspace />;
+    return <WorkflowSuiteSwitcher />;
 }

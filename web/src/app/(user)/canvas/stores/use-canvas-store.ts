@@ -44,6 +44,7 @@ export type CanvasProject = {
 
 type CanvasStore = {
     hydrated: boolean;
+    syncEnabled: boolean;
     projects: CanvasProject[];
     createProject: (title?: string, options?: { agentConfig?: CanvasAgentConfig; pendingAgentRequest?: CanvasPendingAgentRequest }) => string;
     importProject: (project: Partial<CanvasProject>) => string;
@@ -84,6 +85,10 @@ function queueProjectSave(project: CanvasProject) {
     const previous = projectSaveTimers.get(project.id);
     if (previous) clearTimeout(previous);
 
+    // 记录排队时的登录态：防抖等待期间即使登出后换另一个账号登录（token 已变），
+    // 也不能把上一位用户的画布写到新会话下。
+    const scheduledToken = useUserStore.getState().token;
+    const scheduledSyncEnabled = accountCanvasSyncEnabled;
     projectSaveTimers.set(
         project.id,
         setTimeout(() => {
@@ -92,32 +97,45 @@ function queueProjectSave(project: CanvasProject) {
             const syncEnabled = accountCanvasSyncEnabled;
             if (
                 !token ||
+                !scheduledToken ||
+                token !== scheduledToken ||
                 !syncEnabled ||
-                !accountCanvasSyncEnabled ||
-                useUserStore.getState().token !== token
+                !scheduledSyncEnabled ||
+                !accountCanvasSyncEnabled
             ) {
                 return;
             }
+            // 异步保存前再确认项目仍存在：项目可能已在防抖期间被删除 / 被远端同步替换。
+            const latestProject = useCanvasStore
+                .getState()
+                .projects.find((item) => item.id === project.id);
+            if (!latestProject) return;
             // 摘要态（内容未加载）不能直接回写：该画布 nodes 为空，写上去会清空服务端数据。
             // 先把完整内容拉回来，再用本次改动覆盖元数据（如列表页重命名）。
-            if (project.contentLoaded === false) {
+            if (latestProject.contentLoaded === false) {
                 void useCanvasStore
                     .getState()
                     .loadProjectContent(project.id)
                     .then((loaded) => {
                         if (!loaded || loaded.contentLoaded === false) return;
-                        return saveCanvasProject(token, {
+                        const latestToken = useUserStore.getState().token;
+                        if (!latestToken || latestToken !== token || !accountCanvasSyncEnabled) return;
+                        const latest = useCanvasStore.getState().projects.find((item) => item.id === project.id);
+                        if (!latest || latest.contentLoaded === false) return;
+                        return saveCanvasProject(latestToken, {
                             ...loaded,
-                            ...project,
-                            nodes: loaded.nodes,
-                            connections: loaded.connections,
+                            ...latest,
+                            nodes: latest.nodes,
+                            connections: latest.connections,
                             contentLoaded: true,
+                            nodeCount: latest.nodes.length,
+                            connectionCount: latest.connections.length,
                         });
                     })
                     .catch(() => undefined);
                 return;
             }
-            void saveCanvasProject(token, project).catch(() => undefined);
+            void saveCanvasProject(token, latestProject).catch(() => undefined);
         }, 400),
     );
 }
@@ -188,7 +206,8 @@ async function reconcileCanvasProjects(
         remoteProjects.map((project) => [project.id, project]),
     );
     const missingProjects = localProjects.filter(
-        (project) => !remoteById.has(project.id),
+        (project) =>
+            project.contentLoaded !== false && !remoteById.has(project.id),
     );
 
     // 本地独有的画布先推进服务端；失败也不阻塞，本地数据仍然完整保留。
@@ -305,6 +324,7 @@ export const useCanvasStore = create<CanvasStore>()(
     persist(
         (set, get) => ({
             hydrated: false,
+            syncEnabled: accountCanvasSyncEnabled,
             projects: [],
             createProject: (title = "未命名画布", options) => {
                 const now = new Date().toISOString();
@@ -371,10 +391,23 @@ export const useCanvasStore = create<CanvasStore>()(
 
                 try {
                     const full = await fetchCanvasProject(token, id);
-                    if (!full || !Array.isArray(full.nodes)) return project;
+                    const latestToken = useUserStore.getState().token;
+                    if (!latestToken || latestToken !== token) {
+                        return get().projects.find((item) => item.id === id) || null;
+                    }
+                    if (!full || !Array.isArray(full.nodes)) {
+                        return get().projects.find((item) => item.id === id) || null;
+                    }
+                    const latest = get().projects.find((item) => item.id === id);
+                    if (!latest) return null;
+                    if (latest.contentLoaded !== false) return latest;
                     const loaded: CanvasProject = {
-                        ...project,
                         ...full,
+                        ...latest,
+                        nodes: full.nodes,
+                        connections: Array.isArray(full.connections)
+                            ? full.connections
+                            : [],
                         contentLoaded: true,
                         nodeCount: full.nodes.length,
                         connectionCount: Array.isArray(full.connections)
@@ -383,13 +416,13 @@ export const useCanvasStore = create<CanvasStore>()(
                     };
                     set((state) => ({
                         projects: state.projects.map((item) =>
-                            item.id === id ? loaded : item,
+                            item.id === id && item.contentLoaded === false ? loaded : item,
                         ),
                     }));
-                    return loaded;
+                    return get().projects.find((item) => item.id === id) || null;
                 } catch {
                     // 拉取失败时保持摘要态：界面提示重试，绝不写入空内容。
-                    return project;
+                    return get().projects.find((item) => item.id === id) || null;
                 }
             },
             renameProject: (id, title) => {
@@ -437,6 +470,7 @@ export const useCanvasStore = create<CanvasStore>()(
             },
             syncWithRemote: async (token, syncEnabled) => {
                 accountCanvasSyncEnabled = syncEnabled;
+                set({ syncEnabled });
                 if (!syncEnabled) return;
                 const localProjects = get().projects;
                 const remoteProjects = await listCanvasProjects(token).catch(
@@ -462,6 +496,7 @@ export const useCanvasStore = create<CanvasStore>()(
             },
             setSyncEnabled: (enabled) => {
                 accountCanvasSyncEnabled = enabled;
+                set({ syncEnabled: enabled });
             },
         }),
         {
@@ -472,7 +507,7 @@ export const useCanvasStore = create<CanvasStore>()(
                     projects: state.projects,
                 }) as StorageValue<CanvasStore>["state"],
             onRehydrateStorage: () => () => {
-                useCanvasStore.setState({ hydrated: true });
+                useCanvasStore.setState({ hydrated: true, syncEnabled: accountCanvasSyncEnabled });
             },
         },
     ),

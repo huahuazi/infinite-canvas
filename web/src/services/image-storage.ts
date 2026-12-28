@@ -372,6 +372,10 @@ export async function imageToDataUrl(image: { url?: string; dataUrl?: string; st
         localUrl,
         resolvedUrl,
         serverObjectId && !directGuestObject ? `/api/files/${encodeURIComponent(serverObjectId)}/content` : "",
+        // 会话内的 blob: 地址（刚上传 / 刚编辑过的图）放在稳定地址之后当兜底：
+        // 以前直接把它们过滤掉，只剩 blob 地址的引用会得到空字符串，请求悄无声息地丢掉参考图。
+        image.dataUrl?.startsWith("blob:") ? image.dataUrl : "",
+        image.url?.startsWith("blob:") ? image.url : "",
     ].filter((url, index, list): url is string => Boolean(url) && list.indexOf(url) === index);
     if (!urls.length) return "";
     let lastError = "";
