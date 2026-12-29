@@ -37,12 +37,14 @@ import { saveAs } from "file-saver";
 
 import { deleteCanvasProjects, deleteCanvasTasks } from "@/services/api/canvas-tasks";
 import { createCanvasImageTask, pollCanvasImageTaskStatus, requestImageQuestion, type CanvasImageTask } from "@/services/api/image";
+import { CANVAS_POLL_FAILURE_LIMIT, formatCanvasPollFailure, isCanvasPollRequestCurrent, recordCanvasPollFailure, recordCanvasPollSuccess } from "@/app/(user)/canvas/utils/canvas-poll-tracker";
 import { createCanvasAudioTask, pollCanvasAudioTaskStatus, type CanvasAudioTask } from "@/services/api/audio";
 import { createVideoGenerationTask, pollVideoGenerationTaskStatus, VIDEO_POLL_INTERVAL_MS, type VideoResponse } from "@/services/api/video";
 import { activeChannelForConfig, channelProtocolForConfig, defaultConfig, type AiConfig, useConfigStore, useEffectiveConfig } from "@/stores/use-config-store";
 import { collectImageStorageKeys, deleteStoredImages, resolveImageUrl, uploadImage, uploadRemoteImageToServer, type UploadedImage } from "@/services/image-storage";
 import { resolveMediaUrl, uploadMediaFile, uploadRemoteMediaToServer, type UploadedFile } from "@/services/file-storage";
-import { postWorkflowImages, subscribeWorkflowImages, type CanvasWorkflowImage } from "@/lib/canvas-workflow-bridge";
+import { ackWorkflowImages, recordWorkflowImageReceipt, subscribeWorkflowImages, type CanvasWorkflowImage } from "@/lib/canvas-workflow-bridge";
+import { getWorkflowIdentityScope, useWorkflowIdentityScope } from "@/components/workflows/workflow-identity";
 import { nanoid } from "nanoid";
 import { getDataUrlByteSize, readImageMeta } from "@/lib/image-utils";
 import { canvasThemes, type CanvasBackgroundMode } from "@/lib/canvas-theme";
@@ -58,7 +60,7 @@ import { fitNodeSize, nodeSizeFromRatio } from "../utils/canvas-node-size";
 import { captureVideoFrame, type VideoFramePosition } from "../utils/canvas-video-frame";
 import { PANORAMA_IMAGE_SIZE, PANORAMA_NODE_SIZE, buildPanoramaPrompt, isCanvasImageNodeType, isPanoramaNodeType } from "../utils/canvas-panorama";
 import { applyCameraPrompt } from "../utils/canvas-camera";
-import { GROUP_PADDING, findContainingGroupId, findGroupDropTarget, getNodeBounds, snapNodesIntoGroup } from "../utils/canvas-group";
+import { GROUP_PADDING, findContainingGroupId, findGroupDropTarget, getNodeBounds, normalizeCanvasGroups, reassignMovedNodesToGroups, snapNodesIntoGroup } from "../utils/canvas-group";
 import { App, Button, Dropdown, Modal } from "antd";
 import { isCogVideoX3Model, modelKey, supportsVideoAudioGeneration, supportsVideoFrameReferences } from "@/lib/video-model-capabilities";
 import { isMimoVoiceCloneModel } from "@/lib/mimo-tts";
@@ -83,7 +85,7 @@ import { CanvasNodeSplitDialog, type CanvasImageSplitParams } from "../component
 import { CanvasNodeExplodeDialog, type CanvasImageExplodePayload } from "../components/canvas-node-explode-dialog";
 import { CanvasNodeRectEditDialog, type CanvasRectEditPayload } from "../components/canvas-node-rect-edit-dialog";
 import { explodeImageNode as executeExplodeImageNode, type ExplodeResult } from "../utils/canvas-explode-ai";
-import { buildMarkedReference, buildRectEditPrompt } from "../utils/canvas-rect-edit";
+import { buildMarkedReference, buildRectEditPrompt, isRectEditItemMarked } from "../utils/canvas-rect-edit";
 import { CanvasNodeUpscaleDialog, type CanvasImageUpscaleParams } from "../components/canvas-node-upscale-dialog";
 import { buildNodeChatMessages, buildNodeGenerationContext, buildNodeGenerationInputs, hydrateNodeGenerationContext, type NodeGenerationContext, type NodeGenerationInput } from "../components/canvas-node-generation";
 import { CanvasNodeHoverToolbar, CanvasNodeInfoModal } from "../components/canvas-node-hover-toolbar";
@@ -230,7 +232,7 @@ export default function CanvasPage() {
     return <InfiniteCanvasPage key={params.id} projectId={params.id} />;
 }
 
-function CanvasRefreshShell() {
+function CanvasRefreshShell({ error, onRetry }: { error?: string | null; onRetry?: () => void } = {}) {
     return (
         <main className="relative h-full min-h-0 overflow-hidden bg-background text-foreground">
             <div
@@ -261,6 +263,19 @@ function CanvasRefreshShell() {
                 <div className="h-4 w-10 rounded bg-current opacity-10" />
                 <div className="size-8 rounded-md bg-current opacity-10" />
             </div>
+            {error ? (
+                <div className="absolute inset-0 z-[60] flex items-center justify-center bg-black/20 p-4 backdrop-blur-[2px]">
+                    <div className="w-full max-w-sm rounded-2xl border bg-white p-5 text-center shadow-2xl dark:bg-stone-900" style={{ borderColor: "var(--border)" }}>
+                        <div className="text-base font-semibold">画布加载失败</div>
+                        <div className="mt-2 break-words text-sm text-stone-500 dark:text-stone-400">{error}</div>
+                        {onRetry ? (
+                            <Button className="mt-4" type="primary" onClick={onRetry}>
+                                重新加载
+                            </Button>
+                        ) : null}
+                    </div>
+                </div>
+            ) : null}
         </main>
     );
 }
@@ -372,6 +387,7 @@ function NodeCreateMenu({ position, onCreate, onUpload, onOpenAssetLibrary, onCl
 function InfiniteCanvasPage({ projectId }: { projectId: string }) {
     const { message } = App.useApp();
     const router = useRouter();
+    const workflowScope = useWorkflowIdentityScope();
     const containerRef = useRef<HTMLDivElement>(null);
     const imageInputRef = useRef<HTMLInputElement>(null);
     const assetInsertPositionRef = useRef<Position | null>(null);
@@ -383,6 +399,10 @@ function InfiniteCanvasPage({ projectId }: { projectId: string }) {
     const historyCommitTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
     const viewportSaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
     const sidePanelSaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+    // 最近一次「已经落盘 / 刚从项目恢复出来」的视口与侧栏签名：
+    // updateProject 是整包回写，恢复后的初始态和原值一样时不应该再触发一次保存（否则等于每次打开画布都整包覆盖一次）。
+    const lastSavedViewportRef = useRef<string | null>(null);
+    const lastSavedPanelsRef = useRef<string | null>(null);
     const focusAnimationRef = useRef<number | null>(null);
     const applyingHistoryRef = useRef(false);
     const historyPausedRef = useRef(false);
@@ -454,6 +474,9 @@ function InfiniteCanvasPage({ projectId }: { projectId: string }) {
     const [assetPickerTab, setAssetPickerTab] = useState<AssetPickerTab>("my-assets");
     const [pendingPanoramaImport, setPendingPanoramaImport] = useState<PendingPanoramaImport | null>(null);
     const [projectLoaded, setProjectLoaded] = useState(false);
+    const [restoreAttempt, setRestoreAttempt] = useState(0);
+    const [restoreError, setRestoreError] = useState<string | null>(null);
+    const loadedProjectIdRef = useRef<string | null>(null);
     const [toolbarNodeId, setToolbarNodeId] = useState<string | null>(null);
     const [nodeImageSettingsOpen, setNodeImageSettingsOpen] = useState(false);
     const [dialogNodeId, setDialogNodeId] = useState<string | null>(null);
@@ -483,6 +506,7 @@ function InfiniteCanvasPage({ projectId }: { projectId: string }) {
     const [dropTargetGroupId, setDropTargetGroupId] = useState<string | null>(null);
     const [referencePickerNodeId, setReferencePickerNodeId] = useState<string | null>(null);
     const [canvasNow, setCanvasNow] = useState(Date.now());
+    const [pollKick, setPollKick] = useState(0);
     const resolvedAgentConfig = useMemo<CanvasAgentConfig>(
         () =>
             agentConfig || {
@@ -535,6 +559,35 @@ function InfiniteCanvasPage({ projectId }: { projectId: string }) {
     const pollingVideoNodeIdsRef = useRef(new Set<string>());
     const pollingImageNodeIdsRef = useRef(new Set<string>());
     const pollingAudioNodeIdsRef = useRef(new Set<string>());
+    // 每个节点每类轮询的请求令牌：reset / 新任务启动后，旧请求的 finally 不得清掉新任务的防重入标记。
+    const pollRequestTokensRef = useRef(new Map<string, number>());
+    const pollRequestSeqRef = useRef(0);
+    // 轮询连续失败计数：连续失败太多（登录过期 / 服务异常 / 任务已被删）时把节点置为失败，不再无限转圈
+    const pollFailureCountsRef = useRef(new Map<string, number>());
+    // 项目切换 / 删除节点 / 清空画布时清掉旧轮询的本地标记（连续失败次数、防重入集合），
+    // 避免下一次项目里同一节点 id 被旧状态挡住或误用旧失败计数。
+    const resetTaskPollTracking = useCallback((nodeIds?: Iterable<string>) => {
+        const ids = nodeIds ? Array.from(nodeIds) : null;
+        const clearSet = (set: Set<string>) => {
+            if (!ids) {
+                set.clear();
+                return;
+            }
+            ids.forEach((id) => set.delete(id));
+        };
+        clearSet(pollingVideoNodeIdsRef.current);
+        clearSet(pollingImageNodeIdsRef.current);
+        clearSet(pollingAudioNodeIdsRef.current);
+        if (!ids) {
+            pollRequestTokensRef.current.clear();
+            pollFailureCountsRef.current.clear();
+            return;
+        }
+        ids.forEach((id) => {
+            (["video", "image", "audio"] as const).forEach((kind) => pollRequestTokensRef.current.delete(canvasPollTrackingKey(kind, id)));
+            pollFailureCountsRef.current.delete(id);
+        });
+    }, []);
     const hasLoadingTimedNodes = nodes.some((node) => node.metadata?.status === NODE_STATUS_LOADING && !node.metadata.content && (node.type === CanvasNodeType.Video || isCanvasImageNodeType(node.type) || node.type === CanvasNodeType.Audio));
 
     const createHistoryEntry = useCallback(
@@ -594,8 +647,16 @@ function InfiniteCanvasPage({ projectId }: { projectId: string }) {
     }, [previewNodeId, getBatchGroupNodes]);
 
     useEffect(() => {
-        if (!hydrated) return;
+        if (!hydrated || !workflowScope) return;
+        let active = true;
+        const restoreIdentityScope = workflowScope;
+        const isCurrentRestore = () => active && getWorkflowIdentityScope() === restoreIdentityScope;
+        loadedProjectIdRef.current = null;
+        resetTaskPollTracking();
+        lastSavedViewportRef.current = null;
+        lastSavedPanelsRef.current = null;
         setProjectLoaded(false);
+        setRestoreError(null);
         setInitialAgentRequest(null);
         setReferencePickerNodeId(null);
         consumedAgentRequestProjectRef.current = null;
@@ -606,47 +667,62 @@ function InfiniteCanvasPage({ projectId }: { projectId: string }) {
         }
 
         const restore = async () => {
-            // 列表接口只回传摘要（不含节点），这里先按需把完整内容拉回来再渲染；
-            // 否则会渲染出一张空画布，甚至把空 nodes 回写覆盖服务端数据。
-            const loaded =
-                project.contentLoaded === false
-                    ? await loadProjectContent(projectId)
-                    : project;
-            if (!loaded || loaded.contentLoaded === false) {
-                message.error("画布内容加载失败，请刷新页面重试");
-                return;
-            }
+            try {
+                // 列表接口只回传摘要（不含节点），这里先按需把完整内容拉回来再渲染；
+                // 否则会渲染出一张空画布，甚至把空 nodes 回写覆盖服务端数据。
+                const loaded = project.contentLoaded === false ? await loadProjectContent(projectId) : project;
+                if (!isCurrentRestore()) return;
+                if (!loaded || loaded.contentLoaded === false) {
+                    const errorText = "画布内容加载失败，可能是网络波动或登录状态已失效。";
+                    setRestoreError(errorText);
+                    message.error(errorText);
+                    return;
+                }
 
-            const restoredNodes = await hydrateCanvasImages(resetInterruptedGeneration(loaded.nodes));
-            const restoredSessions = syncAssistantReferences(loaded.chatSessions || [], restoredNodes, true);
-            setNodes(restoredNodes);
-            setConnections(loaded.connections);
-            setChatSessions(restoredSessions);
-            setActiveChatId(loaded.activeChatId || null);
-            setAgentConfig(loaded.agentConfig || null);
-            setBackgroundMode(loaded.backgroundMode);
-            setShowImageInfo(loaded.showImageInfo || false);
-            setViewport(loaded.viewport);
-            setSidePanel(loaded.sidePanel || DEFAULT_CANVAS_SIDE_PANEL);
-            const restoredAgentPanel = loaded.agentPanel || DEFAULT_CANVAS_AGENT_PANEL;
-            setAgentPanel(restoredAgentPanel);
-            setAssistantMounted(restoredAgentPanel.open);
-            historyRef.current = { past: [], future: [] };
-            if (historyCommitTimerRef.current) {
-                clearTimeout(historyCommitTimerRef.current);
-                historyCommitTimerRef.current = null;
+                const restoredNodes = await hydrateCanvasImages(resetInterruptedGeneration(loaded.nodes), isCurrentRestore);
+                if (!isCurrentRestore()) return;
+                const restoredSessions = syncAssistantReferences(loaded.chatSessions || [], restoredNodes, true);
+                setNodes(restoredNodes);
+                setConnections(loaded.connections);
+                setChatSessions(restoredSessions);
+                setActiveChatId(loaded.activeChatId || null);
+                setAgentConfig(loaded.agentConfig || null);
+                setBackgroundMode(loaded.backgroundMode);
+                setShowImageInfo(loaded.showImageInfo || false);
+                setViewport(loaded.viewport);
+                lastSavedViewportRef.current = viewportSignature(loaded.viewport);
+                const restoredSidePanel = loaded.sidePanel || DEFAULT_CANVAS_SIDE_PANEL;
+                setSidePanel(restoredSidePanel);
+                const restoredAgentPanel = loaded.agentPanel || DEFAULT_CANVAS_AGENT_PANEL;
+                setAgentPanel(restoredAgentPanel);
+                lastSavedPanelsRef.current = panelsSignature(restoredSidePanel, restoredAgentPanel);
+                setAssistantMounted(restoredAgentPanel.open);
+                historyRef.current = { past: [], future: [] };
+                if (historyCommitTimerRef.current) {
+                    clearTimeout(historyCommitTimerRef.current);
+                    historyCommitTimerRef.current = null;
+                }
+                lastHistoryRef.current = {
+                    nodes: restoredNodes,
+                    connections: loaded.connections,
+                    backgroundMode: loaded.backgroundMode,
+                    showImageInfo: loaded.showImageInfo || false,
+                };
+                setHistoryState({ canUndo: false, canRedo: false });
+                loadedProjectIdRef.current = projectId;
+                setProjectLoaded(true);
+            } catch (error) {
+                if (!isCurrentRestore()) return;
+                const errorText = error instanceof Error ? error.message : "画布内容加载失败，请重试";
+                setRestoreError(errorText);
+                message.error(`画布内容加载失败：${errorText}`);
             }
-            lastHistoryRef.current = {
-                nodes: restoredNodes,
-                connections: loaded.connections,
-                backgroundMode: loaded.backgroundMode,
-                showImageInfo: loaded.showImageInfo || false,
-            };
-            setHistoryState({ canUndo: false, canRedo: false });
-            setProjectLoaded(true);
         };
         void restore();
-    }, [hydrated, loadProjectContent, message, openProject, projectId, router]);
+        return () => {
+            active = false;
+        };
+    }, [hydrated, loadProjectContent, message, openProject, projectId, resetTaskPollTracking, restoreAttempt, router, workflowScope]);
 
     useEffect(() => {
         if (!projectLoaded || applyingHistoryRef.current || historyPausedRef.current) return;
@@ -681,55 +757,148 @@ function InfiniteCanvasPage({ projectId }: { projectId: string }) {
 
     useEffect(() => {
         if (!projectLoaded) return;
+        // 连续失败 CANVAS_POLL_FAILURE_LIMIT 次（约 60 秒，5 秒一次）就判定任务状态无法获取，把节点置为失败并提供重试入口。
+        // 以前 .catch(() => undefined) 把错误全吞了：登录过期 / 服务 500 / 任务被删时节点会永远显示加载中。
+        const markPollSuccess = (nodeId: string) => {
+            recordCanvasPollSuccess(pollFailureCountsRef.current, nodeId);
+        };
+        const markPollFailure = (nodeId: string, error: unknown) => {
+            const detail = error instanceof Error && error.message ? error.message : "任务状态查询失败";
+            const { shouldFail } = recordCanvasPollFailure(pollFailureCountsRef.current, nodeId, CANVAS_POLL_FAILURE_LIMIT);
+            if (!shouldFail) return;
+            const errorDetails = formatCanvasPollFailure(detail);
+            setNodes((prev) =>
+                prev.map((item) =>
+                    item.id === nodeId && item.metadata?.status === NODE_STATUS_LOADING && !item.metadata.content
+                        ? { ...item, metadata: { ...item.metadata, status: NODE_STATUS_ERROR, errorDetails, taskPollFailed: true, taskPollError: detail, taskPollFailedAt: Date.now() } }
+                        : item,
+                ),
+            );
+            message.error("任务状态查询失败，已停止等待，请点击节点重试");
+        };
+        let cancelled = false;
+        const isCurrentPoll = () => isCanvasPollRequestCurrent(cancelled, loadedProjectIdRef.current, projectId);
+        const isTargetCurrent = (nodeId: string, kind: CanvasNodeTaskKind, expectedTaskId: string) =>
+            isCurrentPoll() && isCanvasTaskNodeCurrent(nodesRef.current, nodeId, kind, expectedTaskId);
+        const beginPollTracking = (kind: CanvasNodeTaskKind, nodeId: string, pollingSet: Set<string>) => {
+            const token = ++pollRequestSeqRef.current;
+            pollRequestTokensRef.current.set(canvasPollTrackingKey(kind, nodeId), token);
+            pollingSet.add(nodeId);
+            return token;
+        };
+        const endPollTracking = (kind: CanvasNodeTaskKind, nodeId: string, pollingSet: Set<string>, token: number) => {
+            const key = canvasPollTrackingKey(kind, nodeId);
+            if (pollRequestTokensRef.current.get(key) !== token) return;
+            pollRequestTokensRef.current.delete(key);
+            pollingSet.delete(nodeId);
+        };
+        const runVideoPoll = (node: CanvasNodeData) => {
+            const taskId = canvasVideoTaskId(node.metadata);
+            const generationConfig = buildGenerationConfig(effectiveConfig, node, "video");
+            if (!taskId || !isAiConfigReady(generationConfig, generationConfig.model)) return;
+            const token = beginPollTracking("video", node.id, pollingVideoNodeIdsRef.current);
+            const isOwnRequestCurrent = () =>
+                pollRequestTokensRef.current.get(canvasPollTrackingKey("video", node.id)) === token && isTargetCurrent(node.id, "video", taskId);
+            void pollVideoGenerationTaskStatus(generationConfig, canvasVideoTaskFromMetadata(node.metadata))
+                .then(async (task) => {
+                    if (!isOwnRequestCurrent()) return;
+                    const persistedTask = await persistInlineVideoTaskResult(task);
+                    if (!isOwnRequestCurrent()) return;
+                    markPollSuccess(node.id);
+                    setNodes((prev) => {
+                        if (!isCanvasTaskNodeCurrent(prev, node.id, "video", taskId)) return prev;
+                        return applyCanvasVideoTaskUpdate(prev, node.id, persistedTask, generationConfig, node.metadata?.startedAt || Date.now(), { width: node.width, height: node.height });
+                    });
+                })
+                .catch((error) => {
+                    if (!isOwnRequestCurrent()) return;
+                    markPollFailure(node.id, error);
+                })
+                .finally(() => {
+                    endPollTracking("video", node.id, pollingVideoNodeIdsRef.current, token);
+                });
+        };
+        const runImagePoll = (node: CanvasNodeData, taskId: string) => {
+            const token = beginPollTracking("image", node.id, pollingImageNodeIdsRef.current);
+            const isOwnRequestCurrent = () =>
+                pollRequestTokensRef.current.get(canvasPollTrackingKey("image", node.id)) === token && isTargetCurrent(node.id, "image", taskId);
+            void pollCanvasImageTaskStatus(taskId)
+                .then((task) => {
+                    if (!isOwnRequestCurrent()) return;
+                    markPollSuccess(node.id);
+                    setNodes((prev) => {
+                        if (!isCanvasTaskNodeCurrent(prev, node.id, "image", taskId)) return prev;
+                        return applyCanvasImageTaskUpdate(prev, node.id, task, node.metadata?.startedAt || Date.now(), { width: node.width, height: node.height });
+                    });
+                    setConnections((prev) => {
+                        if (!isCurrentPoll() || !isCanvasTaskNodeCurrent(nodesRef.current, node.id, "image", taskId)) return prev;
+                        return applyCanvasImageTaskConnections(prev, node.id, task);
+                    });
+                })
+                .catch((error) => {
+                    if (!isOwnRequestCurrent()) return;
+                    markPollFailure(node.id, error);
+                })
+                .finally(() => {
+                    endPollTracking("image", node.id, pollingImageNodeIdsRef.current, token);
+                });
+        };
+        const runAudioPoll = (node: CanvasNodeData) => {
+            const taskId = node.metadata?.audioTaskId;
+            if (!taskId) return;
+            const token = beginPollTracking("audio", node.id, pollingAudioNodeIdsRef.current);
+            const isOwnRequestCurrent = () =>
+                pollRequestTokensRef.current.get(canvasPollTrackingKey("audio", node.id)) === token && isTargetCurrent(node.id, "audio", taskId);
+            void pollCanvasAudioTaskStatus(taskId)
+                .then(async (task) => {
+                    if (!isOwnRequestCurrent()) return;
+                    const persistedTask = await persistInlineAudioTaskResult(task);
+                    if (!isOwnRequestCurrent()) return;
+                    markPollSuccess(node.id);
+                    setNodes((prev) => {
+                        if (!isCanvasTaskNodeCurrent(prev, node.id, "audio", taskId)) return prev;
+                        return applyCanvasAudioTaskUpdate(prev, node.id, persistedTask, node.metadata?.startedAt || Date.now());
+                    });
+                })
+                .catch((error) => {
+                    if (!isOwnRequestCurrent()) return;
+                    markPollFailure(node.id, error);
+                })
+                .finally(() => {
+                    endPollTracking("audio", node.id, pollingAudioNodeIdsRef.current, token);
+                });
+        };
         const pollCanvasTasks = () => {
+            if (!isCurrentPoll()) return;
             const videoTargets = nodesRef.current.filter((node) => node.type === CanvasNodeType.Video && node.metadata?.status === NODE_STATUS_LOADING && !node.metadata.content && canvasVideoTaskId(node.metadata));
             videoTargets.forEach((node) => {
                 if (pollingVideoNodeIdsRef.current.has(node.id)) return;
-                const taskId = canvasVideoTaskId(node.metadata);
-                const generationConfig = buildGenerationConfig(effectiveConfig, node, "video");
-                if (!taskId || !isAiConfigReady(generationConfig, generationConfig.model)) return;
-                pollingVideoNodeIdsRef.current.add(node.id);
-                void pollVideoGenerationTaskStatus(generationConfig, canvasVideoTaskFromMetadata(node.metadata))
-                    .then((task) => {
-                        setNodes((prev) => applyCanvasVideoTaskUpdate(prev, node.id, task, generationConfig, node.metadata?.startedAt || Date.now(), { width: node.width, height: node.height }));
-                    })
-                    .catch(() => undefined)
-                    .finally(() => {
-                        pollingVideoNodeIdsRef.current.delete(node.id);
-                    });
+                runVideoPoll(node);
             });
             const imageTargets = nodesRef.current.filter((node) => isCanvasImageNodeType(node.type) && node.metadata?.status === NODE_STATUS_LOADING && !node.metadata.content && node.metadata.imageTaskId);
             imageTargets.forEach((node) => {
                 if (pollingImageNodeIdsRef.current.has(node.id) || !node.metadata?.imageTaskId) return;
-                pollingImageNodeIdsRef.current.add(node.id);
-                void pollCanvasImageTaskStatus(node.metadata.imageTaskId)
-                    .then((task) => {
-                        setNodes((prev) => applyCanvasImageTaskUpdate(prev, node.id, task, node.metadata?.startedAt || Date.now(), { width: node.width, height: node.height }));
-                        setConnections((prev) => applyCanvasImageTaskConnections(prev, node.id, task));
-                    })
-                    .catch(() => undefined)
-                    .finally(() => {
-                        pollingImageNodeIdsRef.current.delete(node.id);
-                    });
+                runImagePoll(node, node.metadata.imageTaskId);
             });
             const audioTargets = nodesRef.current.filter((node) => node.type === CanvasNodeType.Audio && node.metadata?.status === NODE_STATUS_LOADING && !node.metadata.content && node.metadata.audioTaskId);
             audioTargets.forEach((node) => {
                 if (pollingAudioNodeIdsRef.current.has(node.id) || !node.metadata?.audioTaskId) return;
-                pollingAudioNodeIdsRef.current.add(node.id);
-                void pollCanvasAudioTaskStatus(node.metadata.audioTaskId)
-                    .then((task) => {
-                        setNodes((prev) => applyCanvasAudioTaskUpdate(prev, node.id, task, node.metadata?.startedAt || Date.now()));
-                    })
-                    .catch(() => undefined)
-                    .finally(() => {
-                        pollingAudioNodeIdsRef.current.delete(node.id);
-                    });
+                runAudioPoll(node);
             });
         };
         pollCanvasTasks();
         const timer = window.setInterval(pollCanvasTasks, VIDEO_POLL_INTERVAL_MS);
-        return () => window.clearInterval(timer);
-    }, [effectiveConfig, isAiConfigReady, projectLoaded]);
+        return () => {
+            cancelled = true;
+            window.clearInterval(timer);
+            // 旧轮询的请求可能还在路上（项目切换 / 配置变化 / 手动恢复都会让 effect 重跑）：
+            // 清掉防重入标记，避免它们的 finally 不执行时把新 effect 的轮询永远挡住。
+            pollingVideoNodeIdsRef.current.clear();
+            pollingImageNodeIdsRef.current.clear();
+            pollingAudioNodeIdsRef.current.clear();
+            pollRequestTokensRef.current.clear();
+        };
+    }, [effectiveConfig, isAiConfigReady, message, pollKick, projectId, projectLoaded]);
 
     useEffect(() => {
         if (!hasLoadingTimedNodes) return;
@@ -745,9 +914,12 @@ function InfiniteCanvasPage({ projectId }: { projectId: string }) {
     useEffect(() => {
         if (!projectLoaded) return;
         if (viewportSaveTimerRef.current) clearTimeout(viewportSaveTimerRef.current);
+        // 只是浏览 / 刚恢复出来的视口与已保存值一致：不回写，避免无意义地整包保存一次项目。
+        if (viewportSignature(viewport) === lastSavedViewportRef.current) return;
         viewportSaveTimerRef.current = setTimeout(() => {
-            updateProject(projectId, { viewport: viewportRef.current });
             viewportSaveTimerRef.current = null;
+            lastSavedViewportRef.current = viewportSignature(viewport);
+            updateProject(projectId, { viewport });
         }, 500);
         return () => {
             if (viewportSaveTimerRef.current) clearTimeout(viewportSaveTimerRef.current);
@@ -757,9 +929,12 @@ function InfiniteCanvasPage({ projectId }: { projectId: string }) {
     useEffect(() => {
         if (!projectLoaded) return;
         if (sidePanelSaveTimerRef.current) clearTimeout(sidePanelSaveTimerRef.current);
+        const signature = panelsSignature(sidePanel, agentPanel);
+        if (signature === lastSavedPanelsRef.current) return;
         sidePanelSaveTimerRef.current = setTimeout(() => {
-            updateProject(projectId, { sidePanel, agentPanel });
             sidePanelSaveTimerRef.current = null;
+            lastSavedPanelsRef.current = signature;
+            updateProject(projectId, { sidePanel, agentPanel });
         }, 500);
         return () => {
             if (sidePanelSaveTimerRef.current) clearTimeout(sidePanelSaveTimerRef.current);
@@ -1147,6 +1322,7 @@ function InfiniteCanvasPage({ projectId }: { projectId: string }) {
                 }
             });
             deleteCanvasTaskRecords([...allIds]);
+            resetTaskPollTracking(allIds);
             const removedNodes = nodesRef.current.filter((node) => allIds.has(node.id));
             const remainingNodes = nodesRef.current.filter((node) => !allIds.has(node.id));
             const removedKeys = collectImageStorageKeys(removedNodes);
@@ -1190,11 +1366,19 @@ function InfiniteCanvasPage({ projectId }: { projectId: string }) {
                     },
                 };
             });
-            const nextConnections = connectionsRef.current.filter((connection) => !allIds.has(connection.fromNodeId) && !allIds.has(connection.toNodeId));
-            nodesRef.current = nextNodes;
+            // 分组清理：删除成员时同步刷新所属分组的 childIds；删除分组时清掉成员悬空 groupId；
+            // 最后一个成员被删后分组本身也会移除，不保留空分组。
+            const normalizedNodes = normalizeCanvasGroups(nextNodes);
+            const remainingNodeIds = new Set(normalizedNodes.map((node) => node.id));
+            // 被连带移除的空分组也纳入本次删除集合，确保关联引用 / 任务记录按已删除处理。
+            nodesRef.current.forEach((node) => {
+                if (!remainingNodeIds.has(node.id)) allIds.add(node.id);
+            });
+            const nextConnections = connectionsRef.current.filter((connection) => remainingNodeIds.has(connection.fromNodeId) && remainingNodeIds.has(connection.toNodeId));
+            nodesRef.current = normalizedNodes;
             connectionsRef.current = nextConnections;
             selectedNodeIdsRef.current = new Set();
-            setNodes(nextNodes);
+            setNodes(normalizedNodes);
             setConnections(nextConnections);
             setSelectedNodeIds(new Set());
             setSelectedConnectionId(null);
@@ -1210,9 +1394,9 @@ function InfiniteCanvasPage({ projectId }: { projectId: string }) {
             setRunningNodeId((current) => (current && allIds.has(current) ? null : current));
             setReferencePickerNodeId((current) => (current && allIds.has(current) ? null : current));
             setContextMenu((current) => (current?.type === "node" && allIds.has(current.nodeId) ? null : current));
-            cleanupCanvasFiles({ projectId, nodes: nextNodes, chatSessions });
+            cleanupCanvasFiles({ projectId, nodes: normalizedNodes, chatSessions });
         },
-        [chatSessions, cleanupCanvasFiles, deleteCanvasTaskRecords, projectId],
+        [chatSessions, cleanupCanvasFiles, deleteCanvasTaskRecords, projectId, resetTaskPollTracking],
     );
 
     const deleteConnection = useCallback((connectionId: string) => {
@@ -1237,6 +1421,7 @@ function InfiniteCanvasPage({ projectId }: { projectId: string }) {
 
     const clearCanvas = useCallback(() => {
         deleteCanvasTaskRecords();
+        resetTaskPollTracking();
         setNodes([]);
         setConnections([]);
         setInfoNodeId(null);
@@ -1249,7 +1434,7 @@ function InfiniteCanvasPage({ projectId }: { projectId: string }) {
         deselectCanvas();
         setClearConfirmOpen(false);
         cleanupCanvasFiles({ projectId, nodes: [], chatSessions: [] });
-    }, [cleanupCanvasFiles, deleteCanvasTaskRecords, deselectCanvas, projectId]);
+    }, [cleanupCanvasFiles, deleteCanvasTaskRecords, deselectCanvas, projectId, resetTaskPollTracking]);
 
     const duplicateNode = useCallback((nodeId: string) => {
         const source = nodesRef.current.find((node) => node.id === nodeId);
@@ -1284,6 +1469,7 @@ function InfiniteCanvasPage({ projectId }: { projectId: string }) {
         group.width = width;
         group.height = height;
         group.position = { x: bounds.left - GROUP_PADDING, y: bounds.top - GROUP_PADDING };
+        group.metadata = { ...group.metadata, childIds: Array.from(selectedIds) };
 
         const nextNodes = [...nodesRef.current.map((node) => (selectedIds.has(node.id) ? { ...node, metadata: { ...node.metadata, groupId: group.id } } : node)), group];
         nodesRef.current = nextNodes;
@@ -1356,10 +1542,15 @@ function InfiniteCanvasPage({ projectId }: { projectId: string }) {
         });
 
         const pastedNodes = nextNodes.map((node) => {
-            const groupId = node.metadata?.groupId;
+            let metadata = node.metadata ? { ...node.metadata } : undefined;
+            const groupId = metadata?.groupId;
             const nextGroupId = groupId ? idMap.get(groupId) : undefined;
-            if (!groupId || nextGroupId) return nextGroupId ? { ...node, metadata: { ...node.metadata, groupId: nextGroupId } } : node;
-            return { ...node, metadata: { ...node.metadata, groupId: undefined } };
+            if (groupId) metadata = { ...metadata, groupId: nextGroupId };
+            if (metadata && node.type === CanvasNodeType.Group) {
+                if (Array.isArray(metadata.childIds)) metadata = { ...metadata, childIds: metadata.childIds.map((childId) => idMap.get(childId)).filter((childId): childId is string => Boolean(childId)) };
+                if (Array.isArray(metadata.memberIds)) metadata = { ...metadata, memberIds: metadata.memberIds.map((childId) => idMap.get(childId)).filter((childId): childId is string => Boolean(childId)) };
+            }
+            return { ...node, metadata };
         });
 
         const nextConnections = clipboard.connections.flatMap((connection, index) => {
@@ -1605,11 +1796,7 @@ function InfiniteCanvasPage({ projectId }: { projectId: string }) {
                 });
                 const targetGroup = findGroupDropTarget(movedIds, moved);
                 if (targetGroup) return snapNodesIntoGroup(movedIds, moved, targetGroup);
-                return moved.map((node) => {
-                    if (!movedIds.has(node.id) || node.type === CanvasNodeType.Group) return node;
-                    const groupId = findContainingGroupId(node, moved);
-                    return node.metadata?.groupId === groupId ? node : { ...node, metadata: { ...node.metadata, groupId } };
-                });
+                return normalizeCanvasGroups(reassignMovedNodesToGroups(movedIds, moved));
             });
         }
 
@@ -2470,7 +2657,7 @@ function InfiniteCanvasPage({ projectId }: { projectId: string }) {
                     generateAudio: "false",
                     characterOrientation: config.videoCharacterOrientation,
                     watermark: config.videoWatermark,
-                    references: realDepth ? [] : [node.metadata.storageKey || node.metadata.content],
+                    references: realDepth ? [] : [node.metadata.storageKey || stableSourceUrl(node.metadata.content)].filter((url): url is string => Boolean(url)),
                     deriveKind: kind,
                     startedAt,
                     progress: 0,
@@ -2505,7 +2692,11 @@ function InfiniteCanvasPage({ projectId }: { projectId: string }) {
                     undefined,
                     { clientTaskId, source: "canvas", sourceId: videoId },
                 );
-                setNodes((prev) => applyCanvasVideoTaskUpdate(prev, videoId, created.task, config, startedAt, size));
+                const persistedTask = await persistInlineVideoTaskResult(created.task);
+                setNodes((prev) => {
+                    if (!isCanvasRetryTaskCurrent(prev, videoId, "video", clientTaskId, persistedTask.video_id)) return prev;
+                    return applyCanvasVideoTaskUpdate(prev, videoId, persistedTask, config, startedAt, size);
+                });
                 message.success(`已提交${preset.label}视频任务`);
             } catch (error) {
                 const errorDetails = error instanceof Error ? error.message : `${preset.label}视频生成失败`;
@@ -2836,13 +3027,18 @@ function InfiniteCanvasPage({ projectId }: { projectId: string }) {
         async (node: CanvasNodeData, payload: CanvasImageExplodePayload) => {
             if (!node.metadata?.content || !payload.elements.length) return;
             setExplodeNodeId(null);
-            const hideExplodeLoading = message.loading("正在爆炸元素...", 0);
             const baseGenerationConfig = buildGenerationConfig(effectiveConfig, node, "image");
+            // 与框选修改一致：配置不完整先弹配置，不要带着缺配置去提交任务（会以奇怪的接口报错收场）
+            if (!isAiConfigReady(baseGenerationConfig, baseGenerationConfig.model)) {
+                openConfigDialog(true);
+                return;
+            }
+            const hideExplodeLoading = message.loading("正在爆炸元素...", 0);
 
             try {
                 const naturalWidth = node.metadata.naturalWidth || node.width;
                 const naturalHeight = node.metadata.naturalHeight || node.height;
-                const { prepared } = await executeExplodeImageNode({
+                const { prepared, warnings } = await executeExplodeImageNode({
                     source: node.metadata.content,
                     title: node.title,
                     elements: payload.elements,
@@ -2855,6 +3051,7 @@ function InfiniteCanvasPage({ projectId }: { projectId: string }) {
                     onProgress: () => {},
                 });
 
+                if (warnings.length) message.warning(warnings.join("；"));
                 if (!prepared.length) {
                     message.warning("没有可生成的元素任务");
                     return;
@@ -2867,12 +3064,16 @@ function InfiniteCanvasPage({ projectId }: { projectId: string }) {
                 const elementTasks = prepared.filter((item) => item.kind === "element");
                 const backgroundTask = prepared.find((item) => item.kind === "background");
 
+                // 参考图（标记图 data URL）先统一落盘为稳定存储键（未同步为 image:，同步开启为 server:），再写进节点元数据，
+                // 否则刷新后重试会因为 data: 地址被丢弃而被误判成「参考图片已丢失」。
+                const taskReferences = await Promise.all(prepared.map((task, index) => requirePersistedReference({ id: `${node.id}-${task.kind}-${index}`, name: task.referenceName, type: "image/png", dataUrl: task.referenceDataUrl })));
+
                 let index = 0;
                 for (const task of prepared) {
                     const childId = nanoid();
                     const clientTaskId = `explode_ai_${Date.now()}_${index}`;
                     const generationConfig = { ...task.config, count: "1", size: node.metadata?.size || "auto" };
-                    const reference = { id: `${node.id}-${task.kind}-${index}`, name: task.referenceName, type: "image/png", dataUrl: task.referenceDataUrl, storageKey: undefined };
+                    const reference = taskReferences[index];
                     const generationMetadata = buildImageGenerationMetadata("edit", generationConfig, 1, [reference]);
                     const childY = node.position.y + index * (node.height + 24);
                     const childNode: CanvasNodeData = {
@@ -2891,8 +3092,15 @@ function InfiniteCanvasPage({ projectId }: { projectId: string }) {
 
                     void createCanvasImageTask(generationConfig, task.prompt, [reference], { nodeId: childId, sourceId: projectId, clientTaskId })
                         .then((created) => {
-                            setNodes((prev) => applyCanvasImageTaskUpdate(prev, childId, created, childNode.metadata?.startedAt || Date.now(), { width: node.width, height: node.height }));
-                            setConnections((prev) => applyCanvasImageTaskConnections(prev, childId, created));
+                            setNodes((prev) => {
+                                if (!isCanvasRetryTaskCurrent(prev, childId, "image", clientTaskId, created.id)) return prev;
+                                return applyCanvasImageTaskUpdate(prev, childId, created, childNode.metadata?.startedAt || Date.now(), { width: node.width, height: node.height });
+                            });
+                            setConnections((prev) =>
+                                isCanvasRetryTaskCurrent(nodesRef.current, childId, "image", clientTaskId, created.id)
+                                    ? applyCanvasImageTaskConnections(prev, childId, created)
+                                    : prev,
+                            );
                         })
                         .catch((error) => {
                             const errorDetails = error instanceof Error ? error.message : "元素生成失败";
@@ -2914,20 +3122,22 @@ function InfiniteCanvasPage({ projectId }: { projectId: string }) {
                 hideExplodeLoading();
             }
         },
-        [effectiveConfig, message, projectId],
+        [effectiveConfig, isAiConfigReady, message, openConfigDialog, projectId],
     );
 
     const rectEditImageNode = useCallback(
         async (node: CanvasNodeData, payload: CanvasRectEditPayload) => {
             if (!node.metadata?.content || !payload.items.length) return;
             setRectEditNodeId(null);
-            const hideRectLoading = message.loading("正在框选修改...", 0);
             const baseGenerationConfig = buildGenerationConfig(effectiveConfig, node, "image");
             const generationConfig = { ...baseGenerationConfig, count: "1", size: node.metadata?.size || "auto" };
+            // 配置不完整时先弹配置：必须发生在 show loading 之前，
+            // 否则提前 return 会把 "正在框选修改..." 的 loading 留在屏幕上不消失。
             if (!isAiConfigReady(generationConfig, generationConfig.model)) {
                 openConfigDialog(true);
                 return;
             }
+            const hideRectLoading = message.loading("正在框选修改...", 0);
             const childId = nanoid();
             const clientTaskId = `client_image_task_${childId}`;
             const naturalWidth = node.metadata.naturalWidth || node.width;
@@ -2937,8 +3147,8 @@ function InfiniteCanvasPage({ projectId }: { projectId: string }) {
                     width: naturalWidth,
                     height: naturalHeight,
                 });
-                const prompt = buildRectEditPrompt(payload.items);
-                const reference = { id: `${node.id}-rect-edit`, name: `image-${node.id}-rect-edit.png`, type: "image/png", dataUrl: markedReference };
+                const prompt = buildRectEditPrompt(payload.items, payload.items.map(isRectEditItemMarked));
+                const reference = await requirePersistedReference({ id: `${node.id}-rect-edit`, name: `image-${node.id}-rect-edit.png`, type: "image/png", dataUrl: markedReference });
                 const generationMetadata = buildImageGenerationMetadata("edit", generationConfig, 1, [reference]);
                 const childNode: CanvasNodeData = {
                     id: childId,
@@ -2956,8 +3166,15 @@ function InfiniteCanvasPage({ projectId }: { projectId: string }) {
                 setSelectedConnectionId(null);
                 setDialogNodeId(childId);
                 const task = await createCanvasImageTask(generationConfig, prompt, [reference], { nodeId: childId, sourceId: projectId, clientTaskId });
-                setNodes((prev) => applyCanvasImageTaskUpdate(prev, childId, task, childNode.metadata?.startedAt || Date.now(), { width: node.width, height: node.height }));
-                setConnections((prev) => applyCanvasImageTaskConnections(prev, childId, task));
+                setNodes((prev) => {
+                    if (!isCanvasRetryTaskCurrent(prev, childId, "image", clientTaskId, task.id)) return prev;
+                    return applyCanvasImageTaskUpdate(prev, childId, task, childNode.metadata?.startedAt || Date.now(), { width: node.width, height: node.height });
+                });
+                setConnections((prev) =>
+                    isCanvasRetryTaskCurrent(nodesRef.current, childId, "image", clientTaskId, task.id)
+                        ? applyCanvasImageTaskConnections(prev, childId, task)
+                        : prev,
+                );
             } catch (error) {
                 const errorDetails = error instanceof Error ? error.message : "框选修改失败";
                 message.error(errorDetails);
@@ -2990,7 +3207,12 @@ function InfiniteCanvasPage({ projectId }: { projectId: string }) {
             const prompt = `参考图中蓝色高亮覆盖区域是需要修改的位置，蓝色只是编辑标记，不要保留在最终图像中。只修改蓝色高亮区域，其他区域的构图、人物、文字、光影和风格保持不变。修改要求：${userPrompt}`;
             const childId = nanoid();
             const clientTaskId = `client_image_task_${childId}`;
-            const markedReference = { id: `${node.id}-marked`, name: `image-${node.id}-marked.png`, type: "image/png", dataUrl: payload.markedDataUrl };
+            // markedDataUrl 是 data URL，写元数据前先落到稳定存储键（未同步为 image:，同步开启为 server:）；落盘失败就停在弹窗里提示，不创建残废节点。
+            const markedReference = await requirePersistedReference({ id: `${node.id}-marked`, name: `image-${node.id}-marked.png`, type: "image/png", dataUrl: payload.markedDataUrl }).catch(() => null);
+            if (!markedReference) {
+                message.error("参考图保存失败：引用已失效或存储不可用，请重试或更换参考图");
+                return;
+            }
             const generationMetadata = buildImageGenerationMetadata("edit", generationConfig, 1, [markedReference]);
             const childNode: CanvasNodeData = {
                 id: childId,
@@ -3010,8 +3232,15 @@ function InfiniteCanvasPage({ projectId }: { projectId: string }) {
             setDialogNodeId(childId);
             try {
                 const task = await createCanvasImageTask(generationConfig, prompt, [markedReference], { nodeId: childId, sourceId: projectId, clientTaskId });
-                setNodes((prev) => applyCanvasImageTaskUpdate(prev, childId, task, childNode.metadata?.startedAt || Date.now(), { width: node.width, height: node.height }));
-                setConnections((prev) => applyCanvasImageTaskConnections(prev, childId, task));
+                setNodes((prev) => {
+                    if (!isCanvasRetryTaskCurrent(prev, childId, "image", clientTaskId, task.id)) return prev;
+                    return applyCanvasImageTaskUpdate(prev, childId, task, childNode.metadata?.startedAt || Date.now(), { width: node.width, height: node.height });
+                });
+                setConnections((prev) =>
+                    isCanvasRetryTaskCurrent(nodesRef.current, childId, "image", clientTaskId, task.id)
+                        ? applyCanvasImageTaskConnections(prev, childId, task)
+                        : prev,
+                );
             } catch (error) {
                 const errorDetails = error instanceof Error ? error.message : "局部修改失败";
                 message.error(errorDetails);
@@ -3070,7 +3299,11 @@ function InfiniteCanvasPage({ projectId }: { projectId: string }) {
             const imageConfig = NODE_DEFAULT_SIZE[CanvasNodeType.Image];
             const title = buildAngleLabel(params);
             const prompt = buildAnglePrompt(params);
-            const referenceImages = [{ id: node.id, name: `image-${node.id}.png`, type: node.metadata.mimeType || "image/png", dataUrl: node.metadata.content, storageKey: node.metadata.storageKey }];
+            const referenceImages = await requirePersistedReferences([{ id: node.id, name: `image-${node.id}.png`, type: node.metadata.mimeType || "image/png", dataUrl: node.metadata.content, storageKey: node.metadata.storageKey }]).catch(() => null);
+            if (!referenceImages) {
+                message.error("参考图保存失败：引用已失效，请重新选择参考图后再试");
+                return;
+            }
             const generationMetadata = buildImageGenerationMetadata("edit", generationConfig, 1, referenceImages);
             const clientTaskId = `client_image_task_${childId}`;
             const startedAt = Date.now();
@@ -3093,8 +3326,15 @@ function InfiniteCanvasPage({ projectId }: { projectId: string }) {
             setDialogNodeId(childId);
             try {
                 const task = await createCanvasImageTask(generationConfig, prompt, referenceImages, { nodeId: childId, sourceId: projectId, clientTaskId });
-                setNodes((prev) => applyCanvasImageTaskUpdate(prev, childId, task, startedAt, { width: imageConfig.width, height: imageConfig.height }));
-                setConnections((prev) => applyCanvasImageTaskConnections(prev, childId, task));
+                setNodes((prev) => {
+                    if (!isCanvasRetryTaskCurrent(prev, childId, "image", clientTaskId, task.id)) return prev;
+                    return applyCanvasImageTaskUpdate(prev, childId, task, startedAt, { width: imageConfig.width, height: imageConfig.height });
+                });
+                setConnections((prev) =>
+                    isCanvasRetryTaskCurrent(nodesRef.current, childId, "image", clientTaskId, task.id)
+                        ? applyCanvasImageTaskConnections(prev, childId, task)
+                        : prev,
+                );
             } catch (error) {
                 const errorDetails = error instanceof Error ? error.message : "生成失败";
                 setNodes((prev) => prev.map((item) => (item.id === childId ? { ...item, metadata: { ...item.metadata, status: NODE_STATUS_ERROR, errorDetails } } : item)));
@@ -3375,7 +3615,7 @@ function InfiniteCanvasPage({ projectId }: { projectId: string }) {
                     const sourceReference: ReferenceImage[] = sourceNode?.metadata?.content
                         ? [{ id: sourceNode.id, name: `image-${sourceNode.id}.png`, type: sourceNode.metadata.mimeType || "image/png", dataUrl: sourceNode.metadata.content, storageKey: sourceNode.metadata.storageKey }]
                         : [];
-                    const referenceImages = [...sourceReference, ...generationContext.referenceImages];
+                    const referenceImages = await requirePersistedReferences([...sourceReference, ...generationContext.referenceImages]);
                     const panoramaPrompt = buildPanoramaPrompt(effectivePrompt, referenceImages.length > 0);
                     const panoramaGenerationConfig = { ...generationConfig, size: PANORAMA_IMAGE_SIZE };
                     const count = getGenerationCount(panoramaGenerationConfig.count);
@@ -3441,6 +3681,7 @@ function InfiniteCanvasPage({ projectId }: { projectId: string }) {
                         },
                     }));
                     const batchConnections = [...(isEmptyPanoramaNode ? [] : [{ id: nanoid(), fromNodeId: nodeId, toNodeId: rootId }]), ...childIds.map((childId) => ({ id: nanoid(), fromNodeId: rootId, toNodeId: childId }))];
+                    if (isEmptyPanoramaNode) resetTaskPollTracking([rootId]);
 
                     setNodes((prev) => [
                         ...prev.map((node) =>
@@ -3475,6 +3716,7 @@ function InfiniteCanvasPage({ projectId }: { projectId: string }) {
                                 });
                                 if (task.image_url || task.url) {
                                     setNodes((prev) => {
+                                        if (!isCanvasRetryTaskCurrent(prev, targetId, "image", targetTaskIds[targetId], task.id)) return prev;
                                         const root = prev.find((node) => node.id === rootId);
                                         let next = applyCanvasImageTaskUpdate(prev, targetId, task, generationStartedAt, { width: panoramaNodeConfig.width, height: panoramaNodeConfig.height });
                                         if (targetId !== rootId && root?.metadata?.primaryImageId === targetId) {
@@ -3485,6 +3727,7 @@ function InfiniteCanvasPage({ projectId }: { projectId: string }) {
                                     return true;
                                 }
                                 setNodes((prev) => {
+                                    if (!isCanvasRetryTaskCurrent(prev, targetId, "image", targetTaskIds[targetId], task.id)) return prev;
                                     const root = prev.find((node) => node.id === rootId);
                                     return prev.map((node) => {
                                         if (node.id !== targetId && node.id !== rootId) return node;
@@ -3544,7 +3787,7 @@ function InfiniteCanvasPage({ projectId }: { projectId: string }) {
                         isImageNode && sourceNode?.metadata?.content
                             ? [{ id: sourceNode.id, name: `image-${sourceNode.id}.png`, type: sourceNode.metadata.mimeType || "image/png", dataUrl: sourceNode.metadata.content, storageKey: sourceNode.metadata.storageKey }]
                             : [];
-                    const referenceImages = sourceReference.length ? sourceReference : generationContext.referenceImages;
+                    const referenceImages = await requirePersistedReferences(sourceReference.length ? sourceReference : generationContext.referenceImages);
                     const generationType = referenceImages.length ? ("edit" as const) : ("generation" as const);
                     const generationMetadata = buildImageGenerationMetadata(generationType, generationConfig, count, referenceImages);
                     const parentConfig = NODE_DEFAULT_SIZE[isConfigNode ? CanvasNodeType.Config : isImageNode ? CanvasNodeType.Image : CanvasNodeType.Text];
@@ -3606,6 +3849,7 @@ function InfiniteCanvasPage({ projectId }: { projectId: string }) {
                         },
                     }));
                     const batchConnections = [...(isEmptyImageNode ? [] : [{ id: nanoid(), fromNodeId: nodeId, toNodeId: rootId }]), ...childIds.map((childId) => ({ id: nanoid(), fromNodeId: rootId, toNodeId: childId }))];
+                    if (isEmptyImageNode) resetTaskPollTracking([rootId]);
 
                     setNodes((prev) => [
                         ...prev.map((node) =>
@@ -3653,6 +3897,7 @@ function InfiniteCanvasPage({ projectId }: { projectId: string }) {
                                 const task = await createCanvasImageTask({ ...generationConfig, count: "1" }, requestPrompt, referenceImages, { nodeId: targetId, sourceId: projectId, clientTaskId: targetTaskIds[targetId] });
                                 if (task.image_url || task.url) {
                                     setNodes((prev) => {
+                                        if (!isCanvasRetryTaskCurrent(prev, targetId, "image", targetTaskIds[targetId], task.id)) return prev;
                                         const root = prev.find((node) => node.id === rootId);
                                         let next = applyCanvasImageTaskUpdate(prev, targetId, task, generationStartedAt, { width: imageSize.width, height: imageSize.height });
                                         if (targetId !== rootId && root?.metadata?.primaryImageId === targetId) {
@@ -3660,10 +3905,15 @@ function InfiniteCanvasPage({ projectId }: { projectId: string }) {
                                         }
                                         return next;
                                     });
-                                    setConnections((prev) => applyCanvasImageTaskConnections(prev, targetId, task));
+                                    setConnections((prev) =>
+                                        isCanvasRetryTaskCurrent(nodesRef.current, targetId, "image", targetTaskIds[targetId], task.id)
+                                            ? applyCanvasImageTaskConnections(prev, targetId, task)
+                                            : prev,
+                                    );
                                     return true;
                                 }
                                 setNodes((prev) => {
+                                    if (!isCanvasRetryTaskCurrent(prev, targetId, "image", targetTaskIds[targetId], task.id)) return prev;
                                     const root = prev.find((node) => node.id === rootId);
                                     return prev.map((node) => {
                                         if (node.id !== targetId && node.id !== rootId) return node;
@@ -3771,6 +4021,7 @@ function InfiniteCanvasPage({ projectId }: { projectId: string }) {
                         },
                     };
                     pendingChildIds = [videoId];
+                    if (isEmptyVideoNode) resetTaskPollTracking([videoId]);
                     setNodes((prev) =>
                         isEmptyVideoNode
                             ? prev.map((node) => (node.id === nodeId ? { ...node, ...videoNode } : node))
@@ -3792,7 +4043,11 @@ function InfiniteCanvasPage({ projectId }: { projectId: string }) {
                         undefined,
                         { clientTaskId, source: "canvas", sourceId: videoId },
                     );
-                    setNodes((prev) => applyCanvasVideoTaskUpdate(prev, videoId, created.task, videoGenerationConfig, generationStartedAt, spec));
+                    const persistedTask = await persistInlineVideoTaskResult(created.task);
+                    setNodes((prev) => {
+                        if (!isCanvasRetryTaskCurrent(prev, videoId, "video", clientTaskId, persistedTask.video_id)) return prev;
+                        return applyCanvasVideoTaskUpdate(prev, videoId, persistedTask, videoGenerationConfig, generationStartedAt, spec);
+                    });
                     return;
                 }
 
@@ -3813,14 +4068,18 @@ function InfiniteCanvasPage({ projectId }: { projectId: string }) {
                         metadata: { prompt: effectivePrompt, status: NODE_STATUS_LOADING, startedAt: generationStartedAt, progress: 0, audioTaskId: clientAudioTaskId, ...buildAudioGenerationMetadata(generationConfig, sourceNode?.metadata) },
                     };
                     pendingChildIds = [audioId];
+                    if (isEmptyAudioNode) resetTaskPollTracking([audioId]);
                     setNodes((prev) =>
                         isEmptyAudioNode
                             ? prev.map((node) => (node.id === nodeId ? { ...node, ...audioNode } : node))
                             : [...prev.map((node) => (node.id === nodeId ? { ...node, metadata: { ...node.metadata, status: NODE_STATUS_SUCCESS } } : node)), audioNode],
                     );
                     if (!isEmptyAudioNode) setConnections((prev) => [...prev, { id: nanoid(), fromNodeId: nodeId, toNodeId: audioId }]);
-                    const task = await createCanvasAudioTask(generationConfig, effectivePrompt, { nodeId: audioId, sourceId: projectId, clientTaskId: clientAudioTaskId }, referenceAudio);
-                    setNodes((prev) => applyCanvasAudioTaskUpdate(prev, audioId, task, generationStartedAt));
+                    const task = await persistInlineAudioTaskResult(await createCanvasAudioTask(generationConfig, effectivePrompt, { nodeId: audioId, sourceId: projectId, clientTaskId: clientAudioTaskId }, referenceAudio));
+                    setNodes((prev) => {
+                        if (!isCanvasRetryTaskCurrent(prev, audioId, "audio", clientAudioTaskId, task.id)) return prev;
+                        return applyCanvasAudioTaskUpdate(prev, audioId, task, generationStartedAt);
+                    });
                     return;
                 }
 
@@ -3882,7 +4141,7 @@ function InfiniteCanvasPage({ projectId }: { projectId: string }) {
                 setRunningNodeId(null);
             }
         },
-        [effectiveConfig, openConfigDialog],
+        [effectiveConfig, openConfigDialog, resetTaskPollTracking],
     );
 
     const getCanvasAgentContext = useCallback(
@@ -4356,6 +4615,40 @@ function InfiniteCanvasPage({ projectId }: { projectId: string }) {
                 return;
             }
 
+            // 轮询因网络 / 登录问题连续失败后保留了任务号：重试只恢复查询，不重新提交生成任务。
+            const resumableTaskId =
+                node.type === CanvasNodeType.Video
+                    ? canvasVideoTaskId(node.metadata)
+                    : node.type === CanvasNodeType.Audio
+                      ? node.metadata?.audioTaskId || ""
+                      : isCanvasImageNodeType(node.type)
+                        ? node.metadata?.imageTaskId || ""
+                        : "";
+            if (node.metadata?.taskPollFailed && resumableTaskId) {
+                const restartedAt = node.metadata.startedAt || Date.now();
+                resetTaskPollTracking([node.id]);
+                setNodes((prev) =>
+                    prev.map((item) =>
+                        item.id === node.id
+                            ? {
+                                  ...item,
+                                  metadata: {
+                                      ...item.metadata,
+                                      status: NODE_STATUS_LOADING,
+                                      errorDetails: undefined,
+                                      taskPollFailed: false,
+                                      taskPollError: undefined,
+                                      startedAt: restartedAt,
+                                  },
+                              }
+                            : item,
+                    ),
+                );
+                setPollKick((value) => value + 1);
+                message.info("已继续查询任务结果，不会重复提交生成任务");
+                return;
+            }
+
             const context = hasSavedImageMetadata ? null : await hydrateNodeGenerationContext(buildNodeGenerationContext(sourceNode.id, nodesRef.current, connectionsRef.current, sourceNode.metadata?.prompt || node.metadata?.prompt || ""));
             const prompt = (isPanorama ? savedImageMetadata?.panoramaFinalPrompt || "" : savedImageMetadata?.prompt || context?.prompt || "").trim();
             const requestPrompt = isPanorama ? prompt : applyCameraPrompt(prompt, savedImageMetadata?.cameraControl || node.metadata?.cameraControl);
@@ -4367,39 +4660,53 @@ function InfiniteCanvasPage({ projectId }: { projectId: string }) {
             const useReferenceImages = generationType ? generationType === "edit" : Boolean(context?.referenceImages.length);
             const retryReferenceImages =
                 hasSavedImageMetadata && savedImageMetadata ? await resolveMetadataReferences(savedImageMetadata) : useReferenceImages ? (context?.referenceImages.length ? context.referenceImages : sourceNodeReferenceImages(batchRoot || sourceNode)) : [];
-            if (useReferenceImages && !retryReferenceImages) {
+            // 重试拿到的引用可能是老数据里的 data:/blob: 地址：先落盘再写回元数据，避免下次重试又失效。
+            // null（区别于空数组 []）表示「参考图没存下来 / 已失效」；落盘失败同样返回 null。
+            const persistedRetryReferences = retryReferenceImages === null ? null : retryReferenceImages.length ? await requirePersistedReferences(retryReferenceImages).catch(() => null) : [];
+            if (useReferenceImages && !persistedRetryReferences) {
                 message.error("参考图片已丢失，无法继续重试");
                 setNodes((prev) => prev.map((item) => (item.id === node.id ? { ...item, metadata: { ...item.metadata, status: NODE_STATUS_ERROR, errorDetails: "参考图片已丢失，无法继续重试" } } : item)));
                 return;
             }
-            const retryImages = retryReferenceImages || [];
+            const retryImages = persistedRetryReferences || [];
 
             setRunningNodeId(node.id);
             const retryStartedAt = Date.now();
-            const retryVideoTaskId = node.type === CanvasNodeType.Video ? `client_video_task_${node.id}` : "";
-            const retryImageTaskId = isCanvasImageNodeType(node.type) ? `client_image_task_${node.id}` : "";
-            const retryAudioTaskId = node.type === CanvasNodeType.Audio ? `client_audio_task_${node.id}` : "";
-            setNodes((prev) =>
-                prev.map((item) =>
-                    item.id === node.id
-                        ? {
-                              ...item,
-                              metadata: {
-                                  ...item.metadata,
-                                  status: NODE_STATUS_LOADING,
-                                  errorDetails: undefined,
-                                  content: undefined,
-                                  storageKey: "",
-                                  progress: 0,
-                                  startedAt: retryStartedAt,
-                                  ...(item.type === CanvasNodeType.Video ? { videoTaskId: retryVideoTaskId, videoTaskVideoId: undefined } : {}),
-                                  ...(isCanvasImageNodeType(item.type) ? { imageTaskId: retryImageTaskId, imageTaskResultId: undefined } : {}),
-                                  ...(item.type === CanvasNodeType.Audio ? { audioTaskId: retryAudioTaskId, audioTaskResultId: undefined } : {}),
-                              },
-                          }
-                        : item,
-                ),
+            // 重试任务号必须带随机后缀：只拼 node.id 的话，导出再导入的画布节点 id 不变，
+            // 另一个账号在同一节点上重试就会生成相同的任务号，服务端按任务号 upsert 会互相覆盖。
+            const retryTaskSuffix = `${node.id}_${nanoid()}`;
+            const retryVideoTaskId = node.type === CanvasNodeType.Video ? `client_video_task_${retryTaskSuffix}` : "";
+            const retryImageTaskId = isCanvasImageNodeType(node.type) ? `client_image_task_${retryTaskSuffix}` : "";
+            const retryAudioTaskId = node.type === CanvasNodeType.Audio ? `client_audio_task_${retryTaskSuffix}` : "";
+            const retryTaskKind: CanvasNodeTaskKind | null = node.type === CanvasNodeType.Video ? "video" : node.type === CanvasNodeType.Audio ? "audio" : isCanvasImageNodeType(node.type) ? "image" : null;
+            const retryTaskId = retryVideoTaskId || retryImageTaskId || retryAudioTaskId;
+            const isRetryResultCurrent = (nodes: CanvasNodeData[]) => {
+                if (retryTaskKind) return isCanvasRetryTaskCurrent(nodes, node.id, retryTaskKind, retryTaskId);
+                return nodes.some((item) => item.id === node.id && item.metadata?.startedAt === retryStartedAt);
+            };
+            // 切换任务：旧轮询的防重入标记、令牌、连续失败计数全部作废，避免旧结果写回或挡住新任务轮询。
+            resetTaskPollTracking([node.id]);
+            const retryNodes = nodesRef.current.map((item) =>
+                item.id === node.id
+                    ? {
+                          ...item,
+                          metadata: {
+                              ...item.metadata,
+                              status: NODE_STATUS_LOADING,
+                              errorDetails: undefined,
+                              content: undefined,
+                              storageKey: "",
+                              progress: 0,
+                              startedAt: retryStartedAt,
+                              ...(item.type === CanvasNodeType.Video ? { videoTaskId: retryVideoTaskId, videoTaskVideoId: undefined } : {}),
+                              ...(isCanvasImageNodeType(item.type) ? { imageTaskId: retryImageTaskId, imageTaskResultId: undefined } : {}),
+                              ...(item.type === CanvasNodeType.Audio ? { audioTaskId: retryAudioTaskId, audioTaskResultId: undefined } : {}),
+                          },
+                      }
+                    : item,
             );
+            nodesRef.current = retryNodes;
+            setNodes(retryNodes);
 
             try {
                 if (node.type === CanvasNodeType.Text) {
@@ -4422,31 +4729,42 @@ function InfiniteCanvasPage({ projectId }: { projectId: string }) {
                     const references = frameReferencesEnabled ? retryImages : [...retryImages, ...[context?.firstFrame, context?.lastFrame].filter((image): image is ReferenceImage => Boolean(image))];
                     // 重试同样要带上素材库引用，否则重试会退回含真人审核失败。
                     const arkRefs = arkAssetReferences(node.metadata?.arkAssets);
-                    const created = await createVideoGenerationTask(videoGenerationConfig, requestPrompt, {
-                        references: [...references, ...arkRefs.images],
-                        firstFrame,
-                        lastFrame,
-                        videoReferences: [...(context?.referenceVideos || []), ...arkRefs.videos],
-                        audioReferences: [...(context?.referenceAudios || []), ...arkRefs.audios],
-                    }, undefined, {
-                        clientTaskId: retryVideoTaskId,
-                        source: "canvas",
-                        sourceId: node.id,
+                    const created = await createVideoGenerationTask(
+                        videoGenerationConfig,
+                        requestPrompt,
+                        {
+                            references: [...references, ...arkRefs.images],
+                            firstFrame,
+                            lastFrame,
+                            videoReferences: [...(context?.referenceVideos || []), ...arkRefs.videos],
+                            audioReferences: [...(context?.referenceAudios || []), ...arkRefs.audios],
+                        },
+                        undefined,
+                        {
+                            clientTaskId: retryVideoTaskId,
+                            source: "canvas",
+                            sourceId: node.id,
+                        },
+                    );
+                    const persistedTask = await persistInlineVideoTaskResult(created.task);
+                    setNodes((prev) => {
+                        if (!isCanvasRetryTaskCurrent(prev, node.id, "video", retryVideoTaskId, persistedTask.video_id)) return prev;
+                        return applyCanvasVideoTaskUpdate(prev, node.id, persistedTask, videoGenerationConfig, retryStartedAt, { width: node.width, height: node.height });
                     });
-                    setNodes((prev) => applyCanvasVideoTaskUpdate(prev, node.id, created.task, videoGenerationConfig, retryStartedAt, { width: node.width, height: node.height }));
                     return;
                 }
                 if (node.type === CanvasNodeType.Audio) {
                     const referenceAudio = selectMiMoVoiceCloneReference(generationConfig, sourceNode?.metadata, context?.referenceAudios || []);
-                    const task = await createCanvasAudioTask(generationConfig, prompt, { nodeId: node.id, sourceId: projectId, clientTaskId: retryAudioTaskId }, referenceAudio);
-                    setNodes((prev) =>
-                        applyCanvasAudioTaskUpdate(
+                    const task = await persistInlineAudioTaskResult(await createCanvasAudioTask(generationConfig, prompt, { nodeId: node.id, sourceId: projectId, clientTaskId: retryAudioTaskId }, referenceAudio));
+                    setNodes((prev) => {
+                        if (!isCanvasRetryTaskCurrent(prev, node.id, "audio", retryAudioTaskId, task.id)) return prev;
+                        return applyCanvasAudioTaskUpdate(
                             prev.map((item) => (item.id === node.id ? { ...item, metadata: { ...item.metadata, prompt, ...buildAudioGenerationMetadata(generationConfig, sourceNode?.metadata) } } : item)),
                             node.id,
                             task,
                             retryStartedAt,
-                        ),
-                    );
+                        );
+                    });
                     return;
                 }
 
@@ -4463,10 +4781,12 @@ function InfiniteCanvasPage({ projectId }: { projectId: string }) {
                           size: generationConfig.size,
                           quality: generationConfig.quality,
                           count: savedImageMetadata.count || 1,
-                          references: savedImageMetadata.references,
+                          // 重试时把落盘后的稳定引用写回元数据：老数据里的 data:/blob: 引用会被替换成 image: 或 server: 键，不再依赖内联地址。
+                          references: useReferenceImages ? retryImages.map(stableReferenceUrl).filter((url): url is string => Boolean(url)) : savedImageMetadata.references,
                       }
                     : buildImageGenerationMetadata(useReferenceImages ? "edit" : "generation", generationConfig, 1, retryImages);
                 setNodes((prev) => {
+                    if (!isCanvasRetryTaskCurrent(prev, node.id, "image", retryImageTaskId, task.id)) return prev;
                     const next = prev.map((item) =>
                         item.id === node.id
                             ? {
@@ -4494,16 +4814,25 @@ function InfiniteCanvasPage({ projectId }: { projectId: string }) {
                     );
                     return task.image_url || task.url ? applyCanvasImageTaskUpdate(next, node.id, task, retryStartedAt, { width: node.width, height: node.height }) : next;
                 });
-                if (task.image_url || task.url) setConnections((prev) => applyCanvasImageTaskConnections(prev, node.id, task));
+                if (task.image_url || task.url) {
+                    setConnections((prev) =>
+                        isCanvasRetryTaskCurrent(nodesRef.current, node.id, "image", retryImageTaskId, task.id)
+                            ? applyCanvasImageTaskConnections(prev, node.id, task)
+                            : prev,
+                    );
+                }
             } catch (error) {
                 const errorDetails = error instanceof Error ? error.message : "生成失败";
                 message.error(errorDetails);
-                setNodes((prev) => prev.map((item) => (item.id === node.id ? { ...item, metadata: { ...item.metadata, status: NODE_STATUS_ERROR, errorDetails } } : item)));
+                setNodes((prev) => {
+                    if (!isRetryResultCurrent(prev)) return prev;
+                    return prev.map((item) => (item.id === node.id ? { ...item, metadata: { ...item.metadata, status: NODE_STATUS_ERROR, errorDetails } } : item));
+                });
             } finally {
                 setRunningNodeId(null);
             }
         },
-        [effectiveConfig, message, openConfigDialog, projectId],
+        [effectiveConfig, message, openConfigDialog, projectId, resetTaskPollTracking],
     );
 
     const generateImageFromTextNode = useCallback(
@@ -4545,11 +4874,17 @@ function InfiniteCanvasPage({ projectId }: { projectId: string }) {
 
     const insertAssistantImage = useCallback(
         async (image: CanvasAssistantImage, position?: Position, nodeId?: string) => {
+            const id = nodeId || `image-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+            if (nodesRef.current.some((item) => item.id === id)) {
+                setSelectedNodeIds(new Set([id]));
+                setSelectedConnectionId(null);
+                setDialogNodeId(id);
+                return true;
+            }
             const storedImage = { url: image.dataUrl, storageKey: image.storageKey || "", width: 1, height: 1, bytes: 0, mimeType: "image/png" };
             const meta = storedImage.width === 1 && storedImage.height === 1 ? await readImageMeta(storedImage.url) : storedImage;
             const config = fitNodeSize(meta.width, meta.height);
             const center = position || screenToCanvas((containerRef.current?.getBoundingClientRect().left || 0) + size.width / 2, (containerRef.current?.getBoundingClientRect().top || 0) + size.height / 2);
-            const id = nodeId || `image-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
             const node: CanvasNodeData = {
                 id,
                 type: CanvasNodeType.Image,
@@ -4560,10 +4895,14 @@ function InfiniteCanvasPage({ projectId }: { projectId: string }) {
                 metadata: { ...imageMetadata({ ...storedImage, width: meta.width, height: meta.height }), prompt: image.prompt },
             };
 
-            setNodes((prev) => [...prev, node]);
+            // 同一张工作流结果可能因补投 / 重试并发到达，落节点时按 id 再去一次重，避免出现重复节点与重复 React key。
+            // 同步更新 nodesRef：调用方（工作流接收端）需要在真正插入节点后再记录逐图回执，不能提前按队列消失算成功。
+            if (!nodesRef.current.some((item) => item.id === id)) nodesRef.current = [...nodesRef.current, node];
+            setNodes((prev) => (prev.some((item) => item.id === id) ? prev : [...prev, node]));
             setSelectedNodeIds(new Set([id]));
             setSelectedConnectionId(null);
             setDialogNodeId(id);
+            return true;
         },
         [screenToCanvas, size.height, size.width],
     );
@@ -4578,19 +4917,62 @@ function InfiniteCanvasPage({ projectId }: { projectId: string }) {
     useLayoutEffect(() => {
         insertAssistantImageRef.current = insertAssistantImage;
     });
+    // 订阅工作流页推送的生成结果，自动落到画布中心。
+    // 消息带 targetProjectId：只接收投给当前画布的；投给别的画布的消息不 ack，留在收件箱等目标画布打开时接收。
+    // 全部图片落进画布后才 ack，刷新 / 中途失败都能靠收件箱补投，不会丢消息。
     useEffect(() => {
-        const unsubscribe = subscribeWorkflowImages(async (images: CanvasWorkflowImage[]) => {
-            const center = getCanvasCenter();
-            for (const [index, image] of images.entries()) {
-                const url = image.storageKey ? await resolveImageUrl(image.storageKey, image.imageUrl) : image.imageUrl;
-                if (!url) continue;
-                const position = { x: center.x + (index - (images.length - 1) / 2) * 360, y: center.y };
-                await insertAssistantImageRef.current({ id: `workflow-${Date.now()}-${index}`, dataUrl: url, prompt: image.prompt || image.workflowName || "工作流结果", storageKey: image.storageKey || "", source: "asset" }, position);
+        if (!projectLoaded || loadedProjectIdRef.current !== projectId || !workflowScope) return;
+        const subscriptionScope = workflowScope;
+        // 依赖变化 / StrictMode 重挂 / 账号切换时旧订阅的异步回调可能还在执行；用 cancelled + 身份作用域阻止旧回调继续落节点、写回执与 ack。
+        let cancelled = false;
+        const isStale = () => cancelled || loadedProjectIdRef.current !== projectId || getWorkflowIdentityScope() !== subscriptionScope;
+        const unsubscribe = subscribeWorkflowImages(async (images: CanvasWorkflowImage[], payload) => {
+            if (isStale()) return;
+            if (payload.targetProjectId && payload.targetProjectId !== projectId) return;
+            try {
+                // 先把所有图片地址解析完再落节点：任何一张失败都不 ack，留在收件箱等下次重试。
+                const resolved = await Promise.all(
+                    images.map(async (image) => ({
+                        image,
+                        url: image.storageKey ? await resolveImageUrl(image.storageKey, image.imageUrl) : image.imageUrl,
+                    })),
+                );
+                if (isStale()) return;
+                if (resolved.some((entry) => !entry.url)) throw new Error("工作流结果图片地址缺失");
+                const center = getCanvasCenter();
+                for (const [index, entry] of resolved.entries()) {
+                    if (isStale()) return;
+                    const stableImageId = typeof entry.image.imageId === "string" ? entry.image.imageId.trim() : "";
+                    // 用结果图片的稳定 id 生成节点 id：同一张图即使被重复投递（不同 message.id）也只落一次。
+                    const nodeId = stableImageId ? `workflow-${stableImageId}` : `workflow-${payload.id}-${index}`;
+                    const hasImageNode = () => nodesRef.current.some((node) => node.id === nodeId && node.type === CanvasNodeType.Image);
+                    // 重试补投时已经落进画布的同一条结果直接确认，避免重复节点。
+                    if (!hasImageNode()) {
+                        const position = { x: center.x + (index - (resolved.length - 1) / 2) * 360, y: center.y };
+                        const inserted = await insertAssistantImageRef.current({ id: nodeId, dataUrl: entry.url as string, prompt: entry.image.prompt || entry.image.workflowName || "工作流结果", storageKey: entry.image.storageKey || "", source: "asset" }, position);
+                        if (isStale()) return;
+                        if (!inserted || !hasImageNode()) throw new Error("工作流图片节点写入画布失败");
+                    }
+                    // 只有目标画布确认图片节点已插入 / 已存在且回执成功持久化后才记录实际接收；写入失败不 ack。
+                    if (isStale()) return;
+                    if (stableImageId && !recordWorkflowImageReceipt(projectId, stableImageId)) {
+                        throw new Error("保存工作流图片接收回执失败");
+                    }
+                }
+                if (isStale()) return;
+                ackWorkflowImages([payload.id]);
+            } catch (error) {
+                if (isStale()) return;
+                message.error(error instanceof Error ? `工作流结果回传画布失败：${error.message}` : "工作流结果回传画布失败");
+                throw error;
             }
         });
-        return unsubscribe;
+        return () => {
+            cancelled = true;
+            unsubscribe();
+        };
         // eslint-disable-next-line react-hooks/exhaustive-deps
-    }, [getCanvasCenter]);
+    }, [getCanvasCenter, projectId, projectLoaded, workflowScope]);
 
     useEffect(() => {
         if (!projectLoaded || consumedAgentRequestProjectRef.current === projectId) return;
@@ -4721,7 +5103,20 @@ function InfiniteCanvasPage({ projectId }: { projectId: string }) {
                     onImageSettingsOpenChange={nodeImageSettingsOpenChange}
                 />
             ),
-        [configInputsById, connectedNodesByNodeId, disconnectNodeReference, handleConfigNodeChange, handleGenerateNode, handleNodePromptChange, mentionReferencesByNodeId, nodeImageSettingsOpenChange, runningNodeId, startNodeReferenceSelection, videoFrameOptionsByNodeId, videoResourceOptionsByNodeId],
+        [
+            configInputsById,
+            connectedNodesByNodeId,
+            disconnectNodeReference,
+            handleConfigNodeChange,
+            handleGenerateNode,
+            handleNodePromptChange,
+            mentionReferencesByNodeId,
+            nodeImageSettingsOpenChange,
+            runningNodeId,
+            startNodeReferenceSelection,
+            videoFrameOptionsByNodeId,
+            videoResourceOptionsByNodeId,
+        ],
     );
 
     const renderNodeContentPanel = useCallback(
@@ -4746,7 +5141,9 @@ function InfiniteCanvasPage({ projectId }: { projectId: string }) {
         [configInputsById, handleConfigNodeChange, handleGenerateNode, runningNodeId, videoFrameOptionsByNodeId, videoResourceOptionsByNodeId],
     );
 
-    if (!projectLoaded) return <CanvasRefreshShell />;
+    if (!projectLoaded) {
+        return <CanvasRefreshShell error={restoreError} onRetry={() => setRestoreAttempt((value) => value + 1)} />;
+    }
     return (
         <main
             className="flex h-full min-h-0 overflow-hidden"
@@ -5817,8 +6214,72 @@ function buildImageGenerationMetadata(type: CanvasImageGenerationType, config: A
         size: config.size,
         quality: config.quality,
         count,
-        references: references.map(referenceUrl).filter((url): url is string => Boolean(url)),
+        // 只写稳定引用（image: / server: / 远端 URL）；data: / blob: 地址不允许进入项目元数据。
+        references: references.map(stableReferenceUrl).filter((url): url is string => Boolean(url)),
     };
+}
+
+// 元数据里可用的「稳定」引用：本地 image: 键、server: 键、或本身可持久化的远端地址。
+// data:/blob: 是会话级地址：写进项目 JSON 既会塞进大段 base64，刷新后也取不到，重试会被误判「参考图片已丢失」。
+// 节点的 content 只有在不是会话级地址（blob:/data:）时才适合当引用写进元数据。
+function stableSourceUrl(content?: string) {
+    if (!content) return undefined;
+    if (content.startsWith("blob:") || content.startsWith("data:")) return undefined;
+    return content;
+}
+
+function stableReferenceUrl(image: ReferenceImage) {
+    if (image.storageKey) return image.storageKey;
+    if (image.url && !image.url.startsWith("blob:") && !image.url.startsWith("data:")) return image.url;
+    const dataUrl = image.dataUrl || "";
+    if (dataUrl.startsWith("data:") || dataUrl.startsWith("blob:")) return undefined;
+    return dataUrl || undefined;
+}
+
+// 参考图落盘：把 data: / blob: 这类一次性地址存成稳定存储键（dataUrl 原样保留，请求链路不变）。
+// 未开启账号同步时沿用本地 image: 键；开启同步时必须落到可跨设备解析的 server: 键，上传失败返回 null，
+// 由调用方在提交生成任务前提示并停止，不能退回本机 image: 或把 blob: 临时地址写进元数据。
+// 已经是 server: 云端键的引用无需重复上传，本身是远端地址的引用原样返回。
+async function persistReferenceImage(reference: ReferenceImage): Promise<ReferenceImage | null> {
+    const currentStorageKey = reference.storageKey || "";
+    if (currentStorageKey.startsWith("server:")) return reference;
+    const cloudSyncEnabled = isCanvasCloudSyncEnabled();
+    const source = reference.dataUrl || reference.url || "";
+    const isInlineSource = source.startsWith("data:") || source.startsWith("blob:");
+    if (!cloudSyncEnabled) {
+        if (currentStorageKey || !isInlineSource) return reference;
+        try {
+            const uploaded = await uploadImage(source, { localOnly: true });
+            if (!uploaded.storageKey.startsWith("image:")) return null;
+            return { ...reference, storageKey: uploaded.storageKey };
+        } catch {
+            return null;
+        }
+    }
+    if (!currentStorageKey && !isInlineSource) return reference;
+    if (!source) return null;
+    try {
+        const uploaded = await uploadRemoteImageToServer(source, reference.name || `reference-${reference.id}.png`);
+        if (!uploaded.storageKey.startsWith("server:")) return null;
+        return { ...reference, storageKey: uploaded.storageKey };
+    } catch {
+        return null;
+    }
+}
+
+async function persistReferenceImages(references: ReferenceImage[]): Promise<(ReferenceImage | null)[]> {
+    return Promise.all(references.map((reference) => persistReferenceImage(reference)));
+}
+
+// 生成前必经的落盘步骤：任何一张参考图无法落盘就整体失败并明确报错，不允许悄悄丢掉引用。
+async function requirePersistedReferences(references: ReferenceImage[]): Promise<ReferenceImage[]> {
+    const persisted = await persistReferenceImages(references);
+    if (persisted.some((item) => !item || !stableReferenceUrl(item))) throw new Error("参考图保存失败：引用已失效或存储不可用，请重新选择参考图后再试");
+    return persisted as ReferenceImage[];
+}
+
+async function requirePersistedReference(reference: ReferenceImage): Promise<ReferenceImage> {
+    return (await requirePersistedReferences([reference]))[0];
 }
 
 function buildAudioGenerationMetadata(config: AiConfig, sourceMetadata?: CanvasNodeMetadata): CanvasNodeMetadata {
@@ -5873,6 +6334,8 @@ function withCanvasVideoAdvancedConfig(config: AiConfig, context: Pick<NodeGener
     };
 }
 
+// 写入视频节点元数据的参考素材清单：只保留稳定引用（同 stableReferenceUrl），
+// 不把 blob:/data: 这类会话级地址写进项目。
 function generationReferenceUrls(context: {
     referenceImages: ReferenceImage[];
     firstFrame?: ReferenceImage | null;
@@ -5880,36 +6343,144 @@ function generationReferenceUrls(context: {
     referenceVideos: Array<{ storageKey?: string; url?: string }>;
     referenceAudios?: Array<{ storageKey?: string; url?: string }>;
 }) {
+    const mediaUrl = (media?: { storageKey?: string; url?: string }) => {
+        if (!media) return undefined;
+        if (media.storageKey) return media.storageKey;
+        if (media.url && !media.url.startsWith("blob:") && !media.url.startsWith("data:")) return media.url;
+        return undefined;
+    };
     return [
-        context.firstFrame ? referenceUrl(context.firstFrame) : null,
-        context.lastFrame ? referenceUrl(context.lastFrame) : null,
-        ...context.referenceImages.map(referenceUrl).filter((url): url is string => Boolean(url)),
-        ...context.referenceVideos.map((video) => video.storageKey || video.url).filter((url): url is string => Boolean(url)),
-        ...(context.referenceAudios || []).map((audio) => audio.storageKey || audio.url).filter((url): url is string => Boolean(url)),
+        context.firstFrame ? stableReferenceUrl(context.firstFrame) : null,
+        context.lastFrame ? stableReferenceUrl(context.lastFrame) : null,
+        ...context.referenceImages.map(stableReferenceUrl),
+        ...context.referenceVideos.map(mediaUrl),
+        ...(context.referenceAudios || []).map(mediaUrl),
     ].filter((url): url is string => Boolean(url));
 }
 
+// 把元数据里的引用还原成可用于重试的 ReferenceImage。
+// 兼容老数据：除了 image: 存储键，还可能是 server: 键、http(s) 地址、内联 data URL，或已失效的 blob URL。
 async function resolveMetadataReferences(metadata: CanvasNodeMetadata) {
     if (metadata.generationType !== "edit") return [];
-    if (!metadata.references?.length) return null;
-    const references = await Promise.all(
-        metadata.references.map(async (url, index) => {
-            const dataUrl = url.startsWith("image:") ? await resolveImageUrl(url, "") : url;
-            return dataUrl ? { id: `${index}`, name: `reference-${index}.png`, type: "image/png", dataUrl, storageKey: url.startsWith("image:") ? url : undefined } : null;
-        }),
-    );
+    const stored = (metadata.references || []).filter((url) => typeof url === "string" && url.trim());
+    // edit 但一条引用都没存（更早版本会把 data URL 引用直接过滤掉）：保留「参考图片已丢失」的判定。
+    if (!stored.length) return null;
+    const references = await Promise.all(stored.map((url, index) => resolveStoredReference(url, index)));
     return references.every(Boolean) ? (references as ReferenceImage[]) : null;
 }
 
-async function hydrateCanvasImages(nodes: CanvasNodeData[]) {
+async function resolveStoredReference(url: string, index: number): Promise<ReferenceImage | null> {
+    const base = { id: `reference-${index}`, name: `reference-${index}.png`, type: "image/png" };
+    if (url.startsWith("image:") || url.startsWith("server:")) {
+        const dataUrl = await resolveImageUrl(url, "").catch(() => "");
+        return dataUrl ? { ...base, dataUrl, storageKey: url } : null;
+    }
+    if (url.startsWith("http://") || url.startsWith("https://") || url.startsWith("/")) return { ...base, dataUrl: url, url };
+    if (url.startsWith("data:") || url.startsWith("blob:")) {
+        // 老数据里的内联 / 临时地址：取得到图就顺手落盘成稳定存储键（未同步 image: / 同步 server:），重试后再写回元数据就不再依赖它。
+        return persistReferenceImage({ ...base, dataUrl: url });
+    }
+    return null;
+}
+
+async function hydrateCanvasImages(nodes: CanvasNodeData[], isCurrent: () => boolean = () => true) {
     return Promise.all(
         nodes.map(async (node) => {
             const content = node.metadata?.content;
-            if ((node.type === CanvasNodeType.Video || node.type === CanvasNodeType.Audio) && node.metadata?.storageKey) return { ...node, metadata: { ...node.metadata, content: await resolveMediaUrl(node.metadata.storageKey, content) } };
+            const isAudioOrVideo = node.type === CanvasNodeType.Video || node.type === CanvasNodeType.Audio;
+            const hasServerMediaKey = isAudioOrVideo && isServerMediaStorageKey(node.metadata?.storageKey);
+            const hasLocalMediaKey = isAudioOrVideo && Boolean(node.metadata?.storageKey) && !hasServerMediaKey;
+            // 旧数据 / 内联结果：音频、视频以 data URL / blob URL 存在节点里时：
+            // - 账号同步开启：只能先转存服务端对象存储；云端不可用时保留原始内联内容，绝不能替换成其他设备读不到的浏览器键（video:/audio:）。
+            // - 未开启同步：转存本地媒体存储，避免整段 base64 跟着项目反复保存。
+            if (isAudioOrVideo && content && isInlineMediaUrl(content) && !hasServerMediaKey && (!hasLocalMediaKey || isCanvasCloudSyncEnabled())) {
+                if (isCanvasCloudSyncEnabled()) {
+                    try {
+                        const filename = `canvas-${node.type === CanvasNodeType.Audio ? "audio" : "video"}-${node.id}.${node.type === CanvasNodeType.Audio ? audioExtension(node.metadata?.mimeType) : "mp4"}`;
+                        const uploaded = await uploadRemoteMediaToServer(content, filename);
+                        if (isServerMediaStorageKey(uploaded.storageKey)) {
+                            return {
+                                ...node,
+                                metadata: {
+                                    ...node.metadata,
+                                    content: uploaded.url,
+                                    storageKey: uploaded.storageKey,
+                                    bytes: uploaded.bytes || node.metadata?.bytes,
+                                    mimeType: node.metadata?.mimeType || uploaded.mimeType,
+                                },
+                            };
+                        }
+                    } catch {
+                        // 云端存储不可用：保留唯一的内联副本
+                    }
+                    return node;
+                }
+                try {
+                    const stored = await uploadMediaFile(content, node.type === CanvasNodeType.Audio ? "audio" : "video");
+                    return { ...node, metadata: { ...node.metadata, content: stored.url, storageKey: stored.storageKey, bytes: stored.bytes || node.metadata?.bytes, mimeType: node.metadata?.mimeType || stored.mimeType } };
+                } catch {
+                    return node;
+                }
+            }
+            if (isAudioOrVideo && node.metadata?.storageKey) return { ...node, metadata: { ...node.metadata, content: await resolveMediaUrl(node.metadata.storageKey, content) } };
             if (!isCanvasImageNodeType(node.type) || !content) return node;
-            if (node.metadata?.storageKey) return { ...node, metadata: { ...node.metadata, content: await resolveImageUrl(node.metadata.storageKey, content) } };
-            if (!content.startsWith("data:image/")) return node;
-            return { ...node, metadata: { ...node.metadata, ...imageMetadata(await uploadImage(content, { localOnly: true })) } };
+            const storageKey = node.metadata?.storageKey;
+            if (isServerMediaStorageKey(storageKey)) return { ...node, metadata: { ...node.metadata, content: await resolveImageUrl(storageKey, content) } };
+            const isInlineImageContent = content.startsWith("data:image/") || content.startsWith("blob:");
+            if (storageKey) {
+                // 未开启同步：继续解析本地 image: 键；开启同步：把仍指向本地的旧引用迁到 server: 云端键。
+                const localUrl = await resolveImageUrl(storageKey, content);
+                if (!isCurrent()) return node;
+                if (!isCanvasCloudSyncEnabled()) return { ...node, metadata: { ...node.metadata, content: localUrl || content } };
+                try {
+                    const uploaded = await uploadRemoteImageToServer(localUrl || content, `canvas-image-${node.id}.png`);
+                    if (!isCurrent()) return node;
+                    if (!uploaded.storageKey.startsWith("server:")) return { ...node, metadata: { ...node.metadata, content: localUrl || content } };
+                    const metadata = imageMetadata(uploaded);
+                    return {
+                        ...node,
+                        metadata: {
+                            ...node.metadata,
+                            ...metadata,
+                            // WebDAV 直传可能返回会话内 blob: 地址，优先保留可恢复的原内容，避免把临时地址写回项目。
+                            content: metadata.content?.startsWith("blob:") ? (localUrl || content) : metadata.content,
+                        },
+                    };
+                } catch {
+                    // 迁移失败：保留本地键与可恢复内容，绝不把节点变成只有临时 blob: 地址。
+                    return { ...node, metadata: { ...node.metadata, content: localUrl || content } };
+                }
+            }
+            if (!isInlineImageContent) return node;
+            if (isCanvasCloudSyncEnabled()) {
+                if (!isCurrent()) return node;
+                try {
+                    const uploaded = await uploadRemoteImageToServer(content, `canvas-image-${node.id}.png`);
+                    if (!isCurrent()) return node;
+                    if (!uploaded.storageKey.startsWith("server:")) return node;
+                    const metadata = imageMetadata(uploaded);
+                    return {
+                        ...node,
+                        metadata: {
+                            ...node.metadata,
+                            ...metadata,
+                            content: metadata.content?.startsWith("blob:") ? content : metadata.content,
+                        },
+                    };
+                } catch {
+                    // 云端存储不可用时保留原始内联内容，刷新后仍可恢复并重试转存。
+                    return node;
+                }
+            }
+            if (!isCurrent()) return node;
+            try {
+                const uploaded = await uploadImage(content, { localOnly: true });
+                if (!isCurrent()) return node;
+                if (!uploaded.storageKey.startsWith("image:")) return node;
+                return { ...node, metadata: { ...node.metadata, ...imageMetadata(uploaded) } };
+            } catch {
+                return node;
+            }
         }),
     );
 }
@@ -6008,6 +6579,8 @@ function applyCanvasVideoTaskUpdate(nodes: CanvasNodeData[], nodeId: string, tas
             startedAt: taskStartedAt,
             durationMs: Date.now() - taskStartedAt,
             progress,
+            taskPollFailed: false,
+            taskPollError: undefined,
             videoTaskId: task.task_id || task.id || node.metadata?.videoTaskId,
             videoTaskVideoId: task.video_id || node.metadata?.videoTaskVideoId,
         };
@@ -6058,6 +6631,8 @@ function applyCanvasImageTaskUpdate(nodes: CanvasNodeData[], nodeId: string, tas
             startedAt: taskStartedAt,
             durationMs: Date.now() - taskStartedAt,
             progress,
+            taskPollFailed: false,
+            taskPollError: undefined,
             imageTaskId: task.id || node.metadata?.imageTaskId,
         };
         if (!completed || !url) return { ...node, metadata };
@@ -6136,6 +6711,92 @@ function applyCanvasImageTaskConnections(connections: CanvasConnection[], nodeId
     return [...connections, ...childIds.flatMap((childId): CanvasConnection[] => (existing.has(`${nodeId}:${childId}`) ? [] : [{ id: `${nodeId}-connection-${childId}`, fromNodeId: nodeId, toNodeId: childId }]))];
 }
 
+// 视口 / 侧栏的「是否真的变了」签名：用于跳过恢复后无意义的整包回写。
+function viewportSignature(viewport?: { x: number; y: number; k: number } | null) {
+    if (!viewport) return "";
+    return `${Math.round(viewport.x * 100)}:${Math.round(viewport.y * 100)}:${Math.round(viewport.k * 1000)}`;
+}
+
+function panelsSignature(sidePanel: unknown, agentPanel: unknown) {
+    try {
+        return JSON.stringify([sidePanel, agentPanel]);
+    } catch {
+        return "";
+    }
+}
+
+function isInlineMediaUrl(url: string) {
+    return url.startsWith("data:") || url.startsWith("blob:");
+}
+
+function isServerMediaStorageKey(storageKey?: string) {
+    return Boolean(storageKey?.startsWith("server:"));
+}
+
+function isCanvasCloudSyncEnabled() {
+    return useCanvasStore.getState().syncEnabled === true;
+}
+
+// 账号代理渠道的音频 / 视频任务会把整段媒体以内联 data URL（或会话内 blob URL）返回。
+// 需要云端同步的画布：必须先转存到服务端对象存储，拿到 server: 键后才替换节点内容；
+// 转存失败时原样返回 task，保留原始内联内容，绝不能退化成只保存客户端 blob / IndexedDB 本地键。
+// 不需要同步的画布：音频仍沿用本地媒体存储（audio: 键）避免 localStorage 配额爆掉。
+async function persistInlineAudioTaskResult(task: CanvasAudioTask): Promise<CanvasAudioTask> {
+    const inlineUrl = task.audio_url || task.url || "";
+    if (!isInlineMediaUrl(inlineUrl) || isServerMediaStorageKey(task.storageKey)) return task;
+
+    if (isCanvasCloudSyncEnabled()) {
+        try {
+            const filename = `canvas-audio-${task.id || nanoid()}.${audioExtension(task.mimeType)}`;
+            const uploaded = await uploadRemoteMediaToServer(inlineUrl, filename);
+            if (!isServerMediaStorageKey(uploaded.storageKey)) return task;
+            return {
+                ...task,
+                url: uploaded.url,
+                audio_url: uploaded.url,
+                storageKey: uploaded.storageKey,
+                mimeType: task.mimeType || uploaded.mimeType,
+                bytes: task.bytes || uploaded.bytes,
+            };
+        } catch {
+            return task;
+        }
+    }
+
+    if (task.storageKey) return task;
+    try {
+        const stored = await uploadMediaFile(inlineUrl, "audio");
+        return {
+            ...task,
+            url: stored.url,
+            audio_url: stored.url,
+            storageKey: stored.storageKey,
+            mimeType: task.mimeType || stored.mimeType,
+            bytes: task.bytes || stored.bytes,
+        };
+    } catch {
+        return task;
+    }
+}
+
+async function persistInlineVideoTaskResult(task: VideoResponse): Promise<VideoResponse> {
+    const inlineUrl = task.video_url || task.url || "";
+    if (!isInlineMediaUrl(inlineUrl) || isServerMediaStorageKey(task.storageKey) || !isCanvasCloudSyncEnabled()) return task;
+    try {
+        const filename = `canvas-video-${task.id || task.task_id || nanoid()}.mp4`;
+        const uploaded = await uploadRemoteMediaToServer(inlineUrl, filename);
+        if (!isServerMediaStorageKey(uploaded.storageKey)) return task;
+        return {
+            ...task,
+            url: uploaded.url,
+            video_url: uploaded.url,
+            storageKey: uploaded.storageKey,
+        };
+    } catch {
+        return task;
+    }
+}
+
 function applyCanvasAudioTaskUpdate(nodes: CanvasNodeData[], nodeId: string, task: CanvasAudioTask, startedAt: number) {
     return nodes.map((node) => {
         if (node.id !== nodeId) return node;
@@ -6151,6 +6812,8 @@ function applyCanvasAudioTaskUpdate(nodes: CanvasNodeData[], nodeId: string, tas
             startedAt: taskStartedAt,
             durationMs: Date.now() - taskStartedAt,
             progress,
+            taskPollFailed: false,
+            taskPollError: undefined,
             audioTaskId: task.id || node.metadata?.audioTaskId,
         };
         if (!completed || !url) return { ...node, metadata };
@@ -6183,6 +6846,47 @@ function canvasVideoTaskFromMetadata(metadata?: CanvasNodeMetadata): VideoRespon
 
 function canvasVideoTaskId(metadata?: CanvasNodeMetadata) {
     return metadata?.videoTaskVideoId || metadata?.videoTaskId || "";
+}
+
+type CanvasNodeTaskKind = "video" | "image" | "audio";
+
+function canvasNodeTaskId(node: CanvasNodeData, kind: CanvasNodeTaskKind) {
+    if (kind === "video") return canvasVideoTaskId(node.metadata);
+    if (kind === "image") return isCanvasImageNodeType(node.type) ? node.metadata?.imageTaskId || "" : "";
+    return node.type === CanvasNodeType.Audio ? node.metadata?.audioTaskId || "" : "";
+}
+
+// 在途结果写回前校验目标节点仍存在且仍属于同一个任务：
+// 删除节点、重试/切换任务后，旧请求的结果（包括连线、成功/失败计数）必须全部丢弃。
+function isCanvasTaskNodeCurrent(nodes: CanvasNodeData[], nodeId: string, kind: CanvasNodeTaskKind, expectedTaskId: string) {
+    if (!expectedTaskId) return false;
+    const node = nodes.find((item) => item.id === nodeId);
+    if (!node) return false;
+    return canvasNodeTaskId(node, kind) === expectedTaskId;
+}
+
+function canvasPollTrackingKey(kind: CanvasNodeTaskKind, nodeId: string) {
+    return `${kind}:${nodeId}`;
+}
+
+// 重试/重新提交时节点先写入本次客户端任务号；轮询可能先把 imageTaskId 等推进到服务端任务号，
+// 因此结果写回时除客户端任务号外，也接受本次结果携带的服务端任务号（新任务会清空旧结果号，不会误匹配）。
+function isCanvasRetryTaskCurrent(
+    nodes: CanvasNodeData[],
+    nodeId: string,
+    kind: CanvasNodeTaskKind,
+    retryTaskId: string,
+    resultTaskId?: string,
+) {
+    const node = nodes.find((item) => item.id === nodeId);
+    if (!node) return false;
+    if (kind === "video") {
+        return node.metadata?.videoTaskId === retryTaskId || Boolean(resultTaskId && node.metadata?.videoTaskVideoId === resultTaskId);
+    }
+    if (kind === "image") {
+        return node.metadata?.imageTaskId === retryTaskId || Boolean(resultTaskId && node.metadata?.imageTaskId === resultTaskId);
+    }
+    return node.metadata?.audioTaskId === retryTaskId || Boolean(resultTaskId && node.metadata?.audioTaskId === resultTaskId);
 }
 
 function canvasVideoTaskCompleted(task: VideoResponse) {
@@ -6268,9 +6972,7 @@ function validateCanvasAgentVideoSeconds(modelName: string, seconds: number, bas
     if (isCogVideoX3Model(key) && seconds !== 5 && seconds !== 10) return "当前 CogVideoX-3 模型仅支持 5 或 10 秒";
     if (key.includes("seedance") && seconds === -1 && fixedDurationOnly) return `当前渠道按秒计费，不支持智能时长，请给 4-${seedanceDurationMax(key)} 之间的具体秒数`;
     if (key.includes("seedance") && seconds !== -1 && (seconds < 4 || seconds > seedanceDurationMax(key))) {
-        return fixedDurationOnly
-            ? `当前 Seedance 模型仅支持 4-${seedanceDurationMax(key)} 秒`
-            : `当前 Seedance 模型仅支持智能时长或 4-${seedanceDurationMax(key)} 秒`;
+        return fixedDurationOnly ? `当前 Seedance 模型仅支持 4-${seedanceDurationMax(key)} 秒` : `当前 Seedance 模型仅支持智能时长或 4-${seedanceDurationMax(key)} 秒`;
     }
     if (isCanvasAgentKlingV3(key) && (seconds < 3 || seconds > 15)) return "当前 Kling 3 模型仅支持 3-15 秒";
     if (isCanvasAgentKlingV26(key) && seconds !== 5 && seconds !== 10) return "当前 Kling 2.6 模型仅支持 5 或 10 秒";

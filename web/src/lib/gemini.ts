@@ -41,7 +41,8 @@ export function geminiDirectHeaders(config: AiConfig) {
 }
 
 export function dataUrlToGeminiInlineData(dataUrl: string) {
-    const match = dataUrl.match(/^data:([^;,]+);base64,(.+)$/s);
+    // 不用 /s（dotAll 是 ES2018，tsconfig target 是 ES2017）；[\s\S] 等价匹配任意字符含换行。
+    const match = dataUrl.match(/^data:([^;,]+);base64,([\s\S]+)$/);
     if (!match) throw new Error("Gemini 素材必须是 Base64 图片数据");
     return { inlineData: { mimeType: match[1], data: match[2] } };
 }

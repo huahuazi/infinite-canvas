@@ -1,28 +1,46 @@
 "use client";
 
-import { App, Button, Checkbox, Empty, Image, Input, Modal, Select, Space, Switch, Tag, Typography } from "antd";
-import { AlertCircle, ArrowDown, ArrowUp, Bot, CheckCircle2, Copy, Download, Edit3, FilePlus2, Globe2, Layers3, LoaderCircle, LockKeyhole, Play, Plus, Sparkles, Trash2, WandSparkles } from "lucide-react";
+import { App, Button, Checkbox, Empty, Image, Input, Modal, Select, Space, Spin, Switch, Tag, Typography } from "antd";
+import { AlertCircle, ArrowDown, ArrowUp, Bot, CheckCircle2, Copy, Download, Edit3, FilePlus2, Globe2, Layers3, LoaderCircle, LockKeyhole, Play, Plus, Send, Sparkles, Trash2, WandSparkles } from "lucide-react";
 import localforage from "localforage";
 import { nanoid } from "nanoid";
 import { saveAs } from "file-saver";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 
 import { ImageSettingsPanel } from "@/components/image-settings-panel";
 import { ModelPicker } from "@/components/model-picker";
 import { AssetPickerModal, type InsertAssetPayload } from "@/app/(user)/canvas/components/asset-picker-modal";
 import { CanvasNodeType } from "@/app/(user)/canvas/types";
 import { useCanvasStore } from "@/app/(user)/canvas/stores/use-canvas-store";
-import { postWorkflowImages } from "@/lib/canvas-workflow-bridge";
 import { canvasThemes, type CanvasTheme } from "@/lib/canvas-theme";
-import { formatBytes, formatDuration, getDataUrlByteSize, readImageMeta } from "@/lib/image-utils";
-import { createCanvasImageTask, requestEdit, requestGeneration, requestImageQuestion, type CanvasImageTask } from "@/services/api/image";
-import { saveImageGenerationLogs } from "@/services/api/generation-logs";
+import { requestCreditCost } from "@/constant/credits";
+import { formatBytes, formatDuration } from "@/lib/image-utils";
+import { requestImageQuestion } from "@/services/api/image";
 import { deleteUserWorkflow, draftUserWorkflow, fetchUserConfig, fetchUserWorkflows, saveUserWorkflow, type CreativeWorkflowRecord } from "@/services/api/user-config";
 import { deleteStoredImages, imageToDataUrl, uploadImage } from "@/services/image-storage";
 import { channelProtocolForConfig, defaultConfig, localChannelForActiveModel, normalizeLocalChannels, useConfigStore, useEffectiveConfig, type AiConfig } from "@/stores/use-config-store";
 import { useThemeStore } from "@/stores/use-theme-store";
 import { useUserStore } from "@/stores/use-user-store";
 import type { ReferenceImage } from "@/types/image";
+
+import {
+    WORKFLOW_DEFAULT_CONCURRENCY,
+    WORKFLOW_MAX_ACTION_IMAGES,
+    WORKFLOW_MAX_ACTION_TASKS,
+    WORKFLOW_TASK_STORE_KEY,
+    isWorkflowTaskActive,
+    normalizeWorkflowConcurrency,
+    useWorkflowTaskEngine,
+    type WorkflowExecutionMode,
+    type WorkflowGenerationConfig,
+    type WorkflowRunResult,
+    type WorkflowRunSpec,
+    type WorkflowTask,
+    type WorkflowTaskInput,
+} from "./workflow-task-runner";
+import { scopedWorkflowStorageKey, scopedWorkflowTaskStoreKey, useWorkflowIdentityScope } from "./workflow-identity";
+
+export type { WorkflowGenerationConfig, WorkflowRunResult } from "./workflow-task-runner";
 
 type WorkflowVariableType = "text" | "textarea" | "number" | "select" | "boolean";
 type WorkflowMode = "single_image" | "multi_image_series";
@@ -36,15 +54,6 @@ type WorkflowVariable = {
     defaultValue: string;
     options: string[];
     placeholder?: string;
-};
-
-export type WorkflowGenerationConfig = Pick<
-    AiConfig,
-    "model" | "imageModel" | "imageChannelId" | "quality" | "size" | "count" | "apiMode" | "timeout" | "streamImages" | "streamPartialImages" | "responseFormatB64Json" | "codexCli"
-> & {
-    systemPrompt: string;
-    promptTemplate: string;
-    negativePrompt: string;
 };
 
 type WorkflowSeriesConfig = {
@@ -77,24 +86,10 @@ type SeriesPromptDraft = {
     id: string;
     title: string;
     prompt: string;
-    status: "draft" | "running" | "success" | "failed";
+    status: "draft" | "queued" | "running" | "partial" | "success" | "failed";
     error?: string;
     resultIds?: string[];
-};
-
-export type WorkflowRunResult = {
-    id: string;
-    workflowId: string;
-    workflowName: string;
-    prompt: string;
-    imageUrl: string;
-    storageKey: string;
-    width: number;
-    height: number;
-    bytes: number;
-    mimeType: string;
-    durationMs: number;
-    createdAt: number;
+    taskId?: string;
 };
 
 export type WorkflowExternalTaskStart = {
@@ -111,11 +106,20 @@ export type WorkflowExternalTaskStart = {
     startedAt: number;
 };
 
+export type WorkflowExternalTaskChildResult = {
+    index: number;
+    status: "success" | "failed";
+    image?: WorkflowRunResult;
+    error?: string;
+};
+
 export type WorkflowExternalTaskSuccess = {
     taskId: string;
     images: WorkflowRunResult[];
     durationMs: number;
     endedAt: number;
+    /** 按子任务下标回传每个位置的成功/失败，避免部分成功时把失败位置留成 pending 或错位覆盖。 */
+    childResults?: WorkflowExternalTaskChildResult[];
 };
 
 export type WorkflowExternalTaskFailure = {
@@ -125,71 +129,9 @@ export type WorkflowExternalTaskFailure = {
     endedAt: number;
 };
 
-type WorkflowTask = {
-    id: string;
-    status: "running" | "success" | "failed";
-    workflowId: string;
-    workflowName: string;
-    prompt: string;
-    inputs: Record<string, string>;
-    references: ReferenceImage[];
-    model: string;
-    apiMode: AiConfig["apiMode"];
-    config: WorkflowGenerationConfig;
-    count: number;
-    startedAt: number;
-    endedAt?: number;
-    durationMs?: number;
-    images: WorkflowRunResult[];
-    error?: string;
-    seriesTitle?: string;
-    seriesIndex?: number;
-};
-
-type ImageHistoryLog = {
-    id: string;
-    createdAt: number;
-    title: string;
-    prompt: string;
-    time: string;
-    model: string;
-    config: WorkflowGenerationConfig & Partial<Pick<AiConfig, "channelMode" | "activeChannelId">>;
-    references: ReferenceImage[];
-    durationMs: number;
-    successCount: number;
-    failCount: number;
-    imageCount: number;
-    size: string;
-    quality: string;
-    status: "生成中" | "成功" | "失败";
-    images: Array<{
-        id: string;
-        dataUrl: string;
-        storageKey: string;
-        durationMs: number;
-        width: number;
-        height: number;
-        bytes: number;
-        mimeType: string;
-    }>;
-    thumbnails: string[];
-    errors: string[];
-    categoryIds: string[];
-    workflowId: string;
-    workflowName: string;
-    workflowInputs: Record<string, unknown>;
-    task?: CanvasImageTask;
-    lastPolledAt?: number;
-};
-
-type GenerationCategory = { id: string; name: string; createdAt: number };
-
 const WORKFLOW_STORE_KEY = "infinite-canvas:creative-workflows";
 const SERIES_DRAFT_STORE_PREFIX = "infinite-canvas:series-drafts:";
-const CATEGORY_STORE_KEY = "infinite-canvas:image_generation_categories";
 const workflowStore = localforage.createInstance({ name: "infinite-canvas", storeName: "creative_workflows" });
-const imageLogStore = localforage.createInstance({ name: "infinite-canvas", storeName: "image_generation_logs" });
-const categoryStore = localforage.createInstance({ name: "infinite-canvas", storeName: "image_generation_categories" });
 
 const variableTypeOptions: Array<{ value: WorkflowVariableType; label: string }> = [
     { value: "text", label: "短文本" },
@@ -224,8 +166,15 @@ export function CreativeWorkflowWorkspace({
     const effectiveConfig = useEffectiveConfig();
     const isAiConfigReady = useConfigStore((state) => state.isAiConfigReady);
     const openConfigDialog = useConfigStore((state) => state.openConfigDialog);
+    const modelCosts = useConfigStore((state) => state.publicSettings?.modelChannel.modelCosts);
     const token = useUserStore((state) => state.token);
     const isUserReady = useUserStore((state) => state.isReady);
+    const workflowScope = useWorkflowIdentityScope();
+    const workflowScopeRef = useRef(workflowScope);
+    workflowScopeRef.current = workflowScope;
+    const workflowStorageKey = scopedWorkflowStorageKey(WORKFLOW_STORE_KEY, workflowScope);
+    const workflowTaskStoreKey = scopedWorkflowTaskStoreKey(WORKFLOW_TASK_STORE_KEY, workflowScope);
+    const [hydratedScope, setHydratedScope] = useState<string | null>(null);
     const [workflows, setWorkflows] = useState<CreativeWorkflow[]>([]);
     const [editingWorkflow, setEditingWorkflow] = useState<CreativeWorkflow | null>(null);
     const [runningWorkflow, setRunningWorkflow] = useState<CreativeWorkflow | null>(null);
@@ -236,10 +185,12 @@ export function CreativeWorkflowWorkspace({
     const [workflowCanvasProjectId, setWorkflowCanvasProjectId] = useState<string | null>(null);
     const [workflowAssetPickerOpen, setWorkflowAssetPickerOpen] = useState(false);
     const [runResults, setRunResults] = useState<WorkflowRunResult[]>([]);
-    const [workflowTasks, setWorkflowTasks] = useState<WorkflowTask[]>([]);
     const [seriesDrafts, setSeriesDrafts] = useState<SeriesPromptDraft[]>([]);
     const [seriesDraftLoading, setSeriesDraftLoading] = useState(false);
+    const [workflowStarting, setWorkflowStarting] = useState(false);
     const [seriesBatchAppend, setSeriesBatchAppend] = useState("");
+    const [workflowOutputProjectId, setWorkflowOutputProjectId] = useState<string | null>(null);
+    const [runConcurrency, setRunConcurrency] = useState(String(WORKFLOW_DEFAULT_CONCURRENCY));
     const [now, setNow] = useState(Date.now());
     const [query, setQuery] = useState("");
     const [workflowCategory, setWorkflowCategory] = useState("all");
@@ -255,7 +206,67 @@ export function CreativeWorkflowWorkspace({
     const agentReferenceInputRef = useRef<HTMLInputElement>(null);
     const [agentAssetPickerOpen, setAgentAssetPickerOpen] = useState(false);
     const workflowSyncEnabledRef = useRef(false);
+    const workflowLoadSeqRef = useRef(0);
     const seriesDraftsLoadedRef = useRef(false);
+    const seriesDraftLoadRef = useRef(0);
+    const effectiveConfigRef = useRef(effectiveConfig);
+    effectiveConfigRef.current = effectiveConfig;
+    const workflowActionLockRef = useRef(false);
+    const canvasProjects = useCanvasStore((state) => state.projects);
+    const canvasProjectOptions = useMemo(() => canvasProjects.map((project) => ({ value: project.id, label: project.title || "未命名画布" })), [canvasProjects]);
+    const hydrated = Boolean(workflowScope && hydratedScope === workflowScope);
+
+    const { engine, tasks: workflowTasks } = useWorkflowTaskEngine(workflowTaskStoreKey, {
+        identityScope: workflowScope,
+        ready: Boolean(workflowTaskStoreKey) && isUserReady,
+        resolveRunConfig: (task) => {
+            const runtime = { model: task.runSpec.model, apiMode: task.runSpec.apiMode, channelId: task.runSpec.channelId };
+            const config = buildRunConfig(effectiveConfigRef.current, task.runSpec.generationConfig, runtime);
+            if (task.executionMode === "remote" && !useUserStore.getState().token) return null;
+            return isAiConfigReady(config, task.runSpec.model) ? config : null;
+        },
+        getStatusConfig: () => effectiveConfigRef.current,
+        onTaskStarted: (task) => {
+            onWorkflowTaskStarted?.({
+                taskId: task.id,
+                workflowId: task.workflowId,
+                workflowName: task.workflowName,
+                prompt: task.prompt,
+                inputs: task.inputs,
+                references: task.references,
+                model: task.model,
+                apiMode: task.apiMode,
+                config: task.config,
+                count: task.count,
+                startedAt: task.startedAt,
+            });
+        },
+        onTaskSettled: (task) => {
+            if (task.executionMode !== "local") return;
+            if (task.images.length) {
+                onWorkflowTaskSuccess?.({
+                    taskId: task.id,
+                    images: task.images,
+                    durationMs: task.durationMs || 0,
+                    endedAt: task.endedAt || Date.now(),
+                    childResults: task.children.map((child) => ({
+                        index: child.index,
+                        status: child.status === "success" && child.images.length ? "success" : "failed",
+                        image: child.images[0],
+                        error: child.error || task.error,
+                    })),
+                });
+            } else {
+                onWorkflowTaskFailure?.({
+                    taskId: task.id,
+                    error: task.error || "工作流运行失败",
+                    durationMs: task.durationMs || 0,
+                    endedAt: task.endedAt || Date.now(),
+                });
+            }
+        },
+        onLogSaved: () => onGenerationLogSaved?.(),
+    });
 
     const filteredWorkflows = useMemo(() => {
         const text = query.trim().toLowerCase();
@@ -271,18 +282,65 @@ export function CreativeWorkflowWorkspace({
     const renderedPrompt = useMemo(() => (runningWorkflow ? renderWorkflowPrompt(runningWorkflow, inputValues) : ""), [inputValues, runningWorkflow]);
     const batchComboCount = useMemo(() => {
         if (!runningWorkflow || runningWorkflow.mode === "multi_image_series") return 1;
-        return expandBatchCombinations(runningWorkflow, inputValues)?.length ?? 1;
+        return countBatchCombinations(runningWorkflow, inputValues);
     }, [inputValues, runningWorkflow]);
-    const runningTaskCount = workflowTasks.filter((task) => task.status === "running").length;
+    const runningTaskCount = workflowTasks.filter((task) => isWorkflowTaskActive(task)).length;
     const activeSeriesDrafts = seriesDrafts.filter((item) => item.status !== "success");
     const agentModel = agentTextModel || effectiveConfig.textModel || "";
     const agentChannelId = agentTextChannelId || effectiveConfig.textChannelId;
     const agentModelInfo = useMemo(() => describeModelSelection(effectiveConfig, agentModel, agentChannelId), [agentChannelId, agentModel, effectiveConfig]);
 
     useEffect(() => {
-        if (!isUserReady) return;
-        void refreshWorkflows();
-    }, [isUserReady, token]);
+        workflowLoadSeqRef.current += 1;
+        seriesDraftLoadRef.current += 1;
+        setHydratedScope(null);
+        setWorkflows([]);
+        setEditingWorkflow(null);
+        setRunningWorkflow(null);
+        setInputValues({});
+        setWorkflowReferences([]);
+        setWorkflowCanvasPickerOpen(false);
+        setWorkflowCanvasProjectId(null);
+        setWorkflowAssetPickerOpen(false);
+        if (workflowReferenceInputRef.current) workflowReferenceInputRef.current.value = "";
+        setRunResults([]);
+        setSeriesDrafts([]);
+        setSeriesDraftLoading(false);
+        setWorkflowStarting(false);
+        setSeriesBatchAppend("");
+        setWorkflowOutputProjectId(null);
+        setRunConcurrency(String(WORKFLOW_DEFAULT_CONCURRENCY));
+        setQuery("");
+        setWorkflowCategory("all");
+        setAgentOpen(false);
+        setAgentPrompt("");
+        setAgentScope("private");
+        setAgentTextModel("");
+        setAgentTextChannelId("");
+        setAgentAssetPickerOpen(false);
+        if (agentReferenceInputRef.current) agentReferenceInputRef.current.value = "";
+        setAgentDraft(null);
+        setAgentWarnings([]);
+        setAgentReferences([]);
+        setAgentLoading(false);
+        workflowSyncEnabledRef.current = false;
+        seriesDraftsLoadedRef.current = false;
+        workflowActionLockRef.current = false;
+        if (!workflowScope || !workflowStorageKey) return;
+        const savedScope = workflowScope;
+        let active = true;
+        void (async () => {
+            try {
+                await refreshWorkflows(savedScope);
+            } finally {
+                if (active && workflowScopeRef.current === savedScope) setHydratedScope(savedScope);
+            }
+        })();
+        return () => {
+            active = false;
+        };
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [workflowScope, workflowStorageKey]);
 
     useEffect(() => {
         if (!agentTextModel && effectiveConfig.textModel) setAgentTextModel(effectiveConfig.textModel);
@@ -296,65 +354,130 @@ export function CreativeWorkflowWorkspace({
     }, [runningTaskCount]);
 
     useEffect(() => {
-        if (!runningWorkflow || runningWorkflow.mode !== "multi_image_series" || !seriesDraftsLoadedRef.current) return;
-        void workflowStore.setItem(seriesDraftStorageKey(runningWorkflow.id), seriesDrafts);
-    }, [runningWorkflow?.id, runningWorkflow?.mode, seriesDrafts]);
+        if (!workflowScope || !hydrated || !runningWorkflow || runningWorkflow.mode !== "multi_image_series" || !seriesDraftsLoadedRef.current) return;
+        void workflowStore.setItem(seriesDraftStorageKey(workflowScope, runningWorkflow.id), seriesDrafts);
+    }, [workflowScope, hydrated, runningWorkflow?.id, runningWorkflow?.mode, seriesDrafts]);
 
-    const refreshWorkflows = async () => {
-        if (token) {
+    useEffect(() => {
+        setRunResults((previous) => {
+            const byId = new Map(previous.map((result) => [result.id, result]));
+            workflowTasks.forEach((task) => task.images.forEach((image) => byId.set(image.id, image)));
+            const next = Array.from(byId.values()).sort((a, b) => b.createdAt - a.createdAt);
+            if (next.length === previous.length && next.every((result, index) => result.id === previous[index]?.id)) return previous;
+            return next;
+        });
+    }, [workflowTasks]);
+
+    useEffect(() => {
+        if (!seriesDrafts.length) return;
+        setSeriesDrafts((previous) => {
+            let changed = false;
+            const next = previous.map((draft) => {
+                if (!draft.taskId) return draft;
+                const task = workflowTasks.find((item) => item.id === draft.taskId);
+                if (!task) return draft;
+                const taskStatus: SeriesPromptDraft["status"] = task.status === "queued" ? "queued" : task.status === "running" ? "running" : task.status === "partial" ? "partial" : task.status === "success" ? "success" : "failed";
+                const resultIds = task.images.map((image) => image.id);
+                if (draft.status === taskStatus && draft.error === task.error && (draft.resultIds || []).join(",") === resultIds.join(",")) return draft;
+                changed = true;
+                return { ...draft, status: taskStatus, error: task.error, resultIds };
+            });
+            return changed ? next : previous;
+        });
+    }, [workflowTasks, seriesDrafts.length]);
+
+    useEffect(() => {
+        engine?.wake();
+    }, [engine, effectiveConfig, token, isUserReady]);
+
+    const refreshWorkflows = async (targetScope = workflowScopeRef.current) => {
+        if (!targetScope || workflowScopeRef.current !== targetScope) return;
+        const storageKey = scopedWorkflowStorageKey(WORKFLOW_STORE_KEY, targetScope);
+        if (!storageKey) return;
+        const seq = ++workflowLoadSeqRef.current;
+        const isCurrent = () => workflowScopeRef.current === targetScope && workflowLoadSeqRef.current === seq;
+        // 远端请求使用发起时的登录态；任何 await 回来后都必须确认作用域未切换，旧账号结果不能写进新账号视图 / 本地库。
+        const activeToken = useUserStore.getState().token;
+        if (activeToken) {
             try {
-                const config = await fetchUserConfig(token);
+                const config = await fetchUserConfig(activeToken);
+                if (!isCurrent()) return;
                 workflowSyncEnabledRef.current = config.syncCapabilities?.workflows === true;
                 if (!workflowSyncEnabledRef.current) throw new Error("workflow sync unavailable");
-                const remote = await fetchUserWorkflows<CreativeWorkflow>(token);
-                const workflows = remote.map(recordToWorkflow).sort((a, b) => b.updatedAt - a.updatedAt);
-                if (workflows.length) {
-                    setWorkflows(workflows);
-                    await workflowStore.setItem(WORKFLOW_STORE_KEY, workflows);
+                const remote = await fetchUserWorkflows<CreativeWorkflow>(activeToken);
+                if (!isCurrent()) return;
+                const remoteWorkflows = remote.map(recordToWorkflow).sort((a, b) => b.updatedAt - a.updatedAt);
+                if (remoteWorkflows.length) {
+                    setWorkflows(remoteWorkflows);
+                    await workflowStore.setItem(storageKey, remoteWorkflows);
                     return;
                 }
-                const local = await workflowStore.getItem<CreativeWorkflow[]>(WORKFLOW_STORE_KEY);
-                const seed = local?.length ? local.map(normalizeWorkflow) : createStarterWorkflows(effectiveConfig);
-                const saved = await Promise.all(seed.map((workflow) => saveUserWorkflow(token, workflowToRecord(normalizeWorkflow(workflow)))));
-                setWorkflows(saved.map(recordToWorkflow).sort((a, b) => b.updatedAt - a.updatedAt));
+                const local = await workflowStore.getItem<CreativeWorkflow[]>(storageKey);
+                if (!isCurrent()) return;
+                const seed = local?.length ? local.map(normalizeWorkflow) : createStarterWorkflows(effectiveConfigRef.current);
+                const saved = await Promise.all(seed.map((workflow) => saveUserWorkflow(activeToken, workflowToRecord(normalizeWorkflow(workflow)))));
+                if (!isCurrent()) return;
+                const savedWorkflows = saved.map(recordToWorkflow).sort((a, b) => b.updatedAt - a.updatedAt);
+                setWorkflows(savedWorkflows);
+                await workflowStore.setItem(storageKey, savedWorkflows);
                 return;
             } catch {
+                if (!isCurrent()) return;
                 // Use local workflows when account sync is unavailable.
             }
         }
-        const stored = await workflowStore.getItem<CreativeWorkflow[]>(WORKFLOW_STORE_KEY);
+        if (!isCurrent()) return;
+        const stored = await workflowStore.getItem<CreativeWorkflow[]>(storageKey);
+        if (!isCurrent()) return;
         if (stored?.length) {
             setWorkflows(stored.map(normalizeWorkflow).sort((a, b) => b.updatedAt - a.updatedAt));
             return;
         }
-        const seed = createStarterWorkflows(effectiveConfig);
+        const seed = createStarterWorkflows(effectiveConfigRef.current);
+        if (!isCurrent()) return;
         setWorkflows(seed);
-        await workflowStore.setItem(WORKFLOW_STORE_KEY, seed);
+        await workflowStore.setItem(storageKey, seed);
     };
 
-    const saveWorkflows = async (items: CreativeWorkflow[]) => {
+    const saveWorkflows = async (items: CreativeWorkflow[], targetScope = workflowScopeRef.current) => {
+        if (!targetScope || workflowScopeRef.current !== targetScope) return;
+        const storageKey = scopedWorkflowStorageKey(WORKFLOW_STORE_KEY, targetScope);
+        if (!storageKey) return;
         const sorted = [...items].sort((a, b) => b.updatedAt - a.updatedAt);
         setWorkflows(sorted);
-        await workflowStore.setItem(WORKFLOW_STORE_KEY, sorted);
+        await workflowStore.setItem(storageKey, sorted);
     };
 
     const openRunner = (workflow: CreativeWorkflow) => {
+        const runScope = workflowScopeRef.current;
+        if (!runScope) return;
+        const loadToken = ++seriesDraftLoadRef.current;
         seriesDraftsLoadedRef.current = false;
         setRunningWorkflow(workflow);
         setInputValues(createDefaultInputValues(workflow));
         setWorkflowReferences([]);
+        setWorkflowOutputProjectId(null);
+        setRunConcurrency(String(normalizeWorkflowConcurrency(workflow.seriesConfig.concurrency)));
         setSeriesDrafts([]);
         if (workflow.mode === "multi_image_series") {
-            void workflowStore.getItem<SeriesPromptDraft[]>(seriesDraftStorageKey(workflow.id)).then((drafts) => {
-                setSeriesDrafts((drafts || []).map(normalizeSeriesDraft));
-                seriesDraftsLoadedRef.current = true;
-            });
+            void workflowStore
+                .getItem<SeriesPromptDraft[]>(seriesDraftStorageKey(runScope, workflow.id))
+                .then((drafts) => {
+                    if (workflowScopeRef.current !== runScope || seriesDraftLoadRef.current !== loadToken) return;
+                    setSeriesDrafts((drafts || []).map(normalizeSeriesDraft));
+                    seriesDraftsLoadedRef.current = true;
+                })
+                .catch(() => {
+                    if (workflowScopeRef.current !== runScope || seriesDraftLoadRef.current !== loadToken) return;
+                    seriesDraftsLoadedRef.current = true;
+                });
         } else {
             seriesDraftsLoadedRef.current = true;
         }
     };
 
     const closeRunner = () => {
+        seriesDraftLoadRef.current += 1;
         setRunningWorkflow(null);
         setSeriesDrafts([]);
         setSeriesBatchAppend("");
@@ -362,6 +485,8 @@ export function CreativeWorkflowWorkspace({
     };
 
     const addWorkflowReferences = async (files?: FileList | null) => {
+        const runScope = workflowScopeRef.current;
+        if (!runScope) return;
         const imageFiles = Array.from(files || []).filter((file) => file.type.startsWith("image/"));
         const next = await Promise.all(
             imageFiles.map(async (file) => {
@@ -369,6 +494,7 @@ export function CreativeWorkflowWorkspace({
                 return { id: nanoid(), name: file.name, type: image.mimeType, dataUrl: image.url, storageKey: image.storageKey, source: "upload" as const, temporary: true };
             }),
         );
+        if (workflowScopeRef.current !== runScope) return;
         setWorkflowReferences((value) => [...value, ...next]);
     };
 
@@ -377,7 +503,8 @@ export function CreativeWorkflowWorkspace({
         const project = useCanvasStore.getState().projects.find((item) => item.id === projectId);
         if (!project) return;
         const node = project.nodes.find((item) => item.id === nodeId);
-        if (!node || !node.metadata?.content) {
+        const metadata = node?.metadata;
+        if (!node || !metadata?.content) {
             message.warning("该节点没有可用图片");
             return;
         }
@@ -386,9 +513,9 @@ export function CreativeWorkflowWorkspace({
             {
                 id: nanoid(),
                 name: node.title || `canvas-${nodeId.slice(-6)}.png`,
-                type: node.metadata.mimeType || "image/png",
-                dataUrl: node.metadata.content,
-                storageKey: node.metadata.storageKey,
+                type: metadata.mimeType || "image/png",
+                dataUrl: metadata.content || "",
+                storageKey: metadata.storageKey,
             },
         ]);
         setWorkflowCanvasPickerOpen(false);
@@ -408,6 +535,8 @@ export function CreativeWorkflowWorkspace({
     };
 
     const addAgentReferences = async (files?: FileList | null) => {
+        const runScope = workflowScopeRef.current;
+        if (!runScope) return;
         const imageFiles = Array.from(files || []).filter((file) => file.type.startsWith("image/"));
         const next = await Promise.all(
             imageFiles.map(async (file) => {
@@ -415,6 +544,7 @@ export function CreativeWorkflowWorkspace({
                 return { id: nanoid(), name: file.name, type: image.mimeType, dataUrl: image.url, storageKey: image.storageKey, source: "upload" as const, temporary: true };
             }),
         );
+        if (workflowScopeRef.current !== runScope) return;
         setAgentReferences((value) => [...value, ...next]);
     };
 
@@ -491,6 +621,8 @@ export function CreativeWorkflowWorkspace({
     };
 
     const saveWorkflow = async (workflow: CreativeWorkflow) => {
+        const runScope = workflowScopeRef.current;
+        if (!runScope) return;
         if (!workflow.name.trim()) {
             message.error("请输入工作流名称");
             return;
@@ -502,18 +634,24 @@ export function CreativeWorkflowWorkspace({
         const now = Date.now();
         let normalized = normalizeWorkflow({ ...workflow, name: workflow.name.trim(), category: workflow.category.trim(), updatedAt: now, createdAt: workflow.createdAt || now });
         try {
-            if (token && workflowSyncEnabledRef.current) {
-                normalized = recordToWorkflow(await saveUserWorkflow(token, workflowToRecord(normalized)));
-                await refreshWorkflows();
+            const activeToken = useUserStore.getState().token;
+            if (activeToken && workflowSyncEnabledRef.current) {
+                const saved = await saveUserWorkflow(activeToken, workflowToRecord(normalized));
+                if (workflowScopeRef.current !== runScope) return;
+                normalized = recordToWorkflow(saved);
+                await refreshWorkflows(runScope);
             } else {
-                await saveWorkflows([normalized, ...workflows.filter((item) => item.id !== normalized.id)]);
+                await saveWorkflows([normalized, ...workflows.filter((item) => item.id !== normalized.id)], runScope);
             }
         } catch (error) {
-            await saveWorkflows([normalized, ...workflows.filter((item) => item.id !== normalized.id)]);
+            if (workflowScopeRef.current !== runScope) return;
+            await saveWorkflows([normalized, ...workflows.filter((item) => item.id !== normalized.id)], runScope);
             message.warning(error instanceof Error && error.message === "接口不存在" ? "工作流同步接口不可用，已先保存到本地。请重启后端后再同步到账号。" : "远端保存失败，已先保存到本地");
         }
+        if (workflowScopeRef.current !== runScope) return;
         if (agentDraft?.id === workflow.id) {
             await cleanupAgentReferences();
+            if (workflowScopeRef.current !== runScope) return;
             setAgentDraft(null);
         }
         setEditingWorkflow(null);
@@ -521,22 +659,29 @@ export function CreativeWorkflowWorkspace({
     };
 
     const duplicateWorkflow = async (workflow: CreativeWorkflow) => {
+        const runScope = workflowScopeRef.current;
+        if (!runScope) return;
         const now = Date.now();
         const copy = normalizeWorkflow({ ...workflow, id: nanoid(), ownerUserId: undefined, editable: true, scope: "private", name: `${workflow.name} 副本`, createdAt: now, updatedAt: now, lastRunAt: undefined });
         try {
-            if (token && workflowSyncEnabledRef.current) {
-                await saveUserWorkflow(token, workflowToRecord(copy));
-                await refreshWorkflows();
+            const activeToken = useUserStore.getState().token;
+            if (activeToken && workflowSyncEnabledRef.current) {
+                await saveUserWorkflow(activeToken, workflowToRecord(copy));
+                if (workflowScopeRef.current !== runScope) return;
+                await refreshWorkflows(runScope);
             } else {
-                await saveWorkflows([copy, ...workflows]);
+                await saveWorkflows([copy, ...workflows], runScope);
             }
         } catch (error) {
-            await saveWorkflows([copy, ...workflows]);
+            if (workflowScopeRef.current !== runScope) return;
+            await saveWorkflows([copy, ...workflows], runScope);
             message.warning(error instanceof Error && error.message === "接口不存在" ? "工作流同步接口不可用，副本已先保存到本地。请重启后端。" : "远端复制失败，副本已先保存到本地");
         }
     };
 
     const deleteWorkflow = (workflow: CreativeWorkflow) => {
+        const runScope = workflowScopeRef.current;
+        if (!runScope) return;
         modal.confirm({
             title: "删除工作流",
             content: `确定删除「${workflow.name}」吗？本地模板会被移除，已生成的图片历史不受影响。`,
@@ -544,29 +689,67 @@ export function CreativeWorkflowWorkspace({
             cancelText: "取消",
             okButtonProps: { danger: true },
             onOk: async () => {
+                if (workflowScopeRef.current !== runScope) return;
                 try {
-                    if (token && workflowSyncEnabledRef.current) {
-                        await deleteUserWorkflow(token, workflow.id);
-                        await refreshWorkflows();
+                    const activeToken = useUserStore.getState().token;
+                    if (activeToken && workflowSyncEnabledRef.current) {
+                        await deleteUserWorkflow(activeToken, workflow.id);
+                        if (workflowScopeRef.current !== runScope) return;
+                        await refreshWorkflows(runScope);
                     } else {
-                        await saveWorkflows(workflows.filter((item) => item.id !== workflow.id));
+                        await saveWorkflows(workflows.filter((item) => item.id !== workflow.id), runScope);
                     }
                 } catch (error) {
-                    await saveWorkflows(workflows.filter((item) => item.id !== workflow.id));
+                    if (workflowScopeRef.current !== runScope) return;
+                    await saveWorkflows(workflows.filter((item) => item.id !== workflow.id), runScope);
                     message.warning(error instanceof Error && error.message === "接口不存在" ? "工作流同步接口不可用，已先从本地移除。请重启后端。" : "远端删除失败，已先从本地移除");
                 }
+                if (workflowScopeRef.current !== runScope) return;
                 if (runningWorkflow?.id === workflow.id) setRunningWorkflow(null);
             },
         });
     };
 
+    const estimateActionCost = (model: string, channelMode: AiConfig["channelMode"], imageCount: number) => {
+        if (channelMode !== "remote") return { known: false, credits: 0, text: "未知（本地渠道按实际计费，不计入算力点）" };
+        const hasCost = Boolean(modelCosts?.some((item) => item.model === model));
+        if (!hasCost) return { known: false, credits: 0, text: `未知（模型 ${model || "未选择"} 未配置算力点价格）` };
+        const credits = requestCreditCost({ channelMode, modelCosts, model, count: imageCount });
+        return { known: true, credits, text: `${credits.toLocaleString()} 算力点（${imageCount} 张 × 现有模型单价）` };
+    };
+
+    const confirmBatchSubmit = (options: { title: string; lines: ReactNode[]; okText: string }) =>
+        new Promise<boolean>((resolve) => {
+            let settled = false;
+            modal.confirm({
+                title: options.title,
+                width: 520,
+                content: <div className="space-y-1.5 text-sm">{options.lines.map((line, index) => <div key={index}>{line}</div>)}</div>,
+                okText: options.okText,
+                cancelText: "取消",
+                onOk: () => {
+                    if (settled) return;
+                    settled = true;
+                    resolve(true);
+                },
+                onCancel: () => {
+                    if (settled) return;
+                    settled = true;
+                    resolve(false);
+                },
+            });
+        });
+
     const runWorkflowAgent = async () => {
+        const runScope = workflowScopeRef.current;
+        if (!runScope) return;
         const text = agentPrompt.trim();
         if (!text) {
             message.error("请输入工作流需求");
             return;
         }
-        if (!token) {
+        const activeToken = useUserStore.getState().token;
+        if (!activeToken) {
             message.warning("请先登录后使用工作流创建 Agent");
             return;
         }
@@ -581,7 +764,8 @@ export function CreativeWorkflowWorkspace({
             }
             const localChannel = effectiveConfig.channelMode === "local" ? localChannelForActiveModel(textConfig) : null;
             const referenceDataUrls = await Promise.all(agentReferences.map((image) => imageToDataUrl(image)));
-            const result = await draftUserWorkflow<Partial<CreativeWorkflow>>(token, {
+            if (workflowScopeRef.current !== runScope) return;
+            const result = await draftUserWorkflow<Partial<CreativeWorkflow>>(activeToken, {
                 prompt: text,
                 scope: agentScope,
                 model: textModel,
@@ -592,12 +776,13 @@ export function CreativeWorkflowWorkspace({
                 apiKey: localChannel?.apiKey,
                 references: referenceDataUrls.filter(Boolean),
             });
+            if (workflowScopeRef.current !== runScope) return;
             setAgentDraft(normalizeAgentDraft(result.draft, effectiveConfig, agentScope));
             setAgentWarnings(result.warnings || []);
         } catch (error) {
-            message.error(error instanceof Error ? error.message : "工作流 Agent 生成失败");
+            if (workflowScopeRef.current === runScope) message.error(error instanceof Error ? error.message : "工作流 Agent 生成失败");
         } finally {
-            setAgentLoading(false);
+            if (workflowScopeRef.current === runScope) setAgentLoading(false);
         }
     };
 
@@ -608,34 +793,106 @@ export function CreativeWorkflowWorkspace({
     };
 
     const runWorkflow = async () => {
-        if (!runningWorkflow) return;
+        const runScope = workflowScopeRef.current;
+        if (!runScope || !runningWorkflow || !engine) return;
+        if (workflowActionLockRef.current || workflowStarting || seriesDraftLoading) return;
         const missing = runningWorkflow.variables.find((item) => item.required && !String(inputValues[item.key] || "").trim());
         if (missing) {
             message.error(`请填写 ${missing.label}`);
             return;
         }
-        if (runningWorkflow.mode === "multi_image_series") {
-            await generateSeriesPromptDrafts();
-            return;
-        }
-
-        // 批量变量注入：填了多值（用 | 分隔）时笛卡尔积展开，逐组启动任务
-        const combinations = expandBatchCombinations(runningWorkflow, inputValues);
-        if (combinations && combinations.length > 1) {
-            const totalCount = combinations.length;
-            message.success(`检测到批量变量：${totalCount} 组组合，开始批量生成`);
-            for (const combo of combinations) {
-                const prompt = renderWorkflowPrompt(runningWorkflow, combo);
-                void startWorkflowImageTask(runningWorkflow, prompt, { ...combo }, [...workflowReferences]);
+        workflowActionLockRef.current = true;
+        setWorkflowStarting(true);
+        try {
+            await engine.ensureReady();
+            if (workflowScopeRef.current !== runScope) return;
+            engine.setConcurrency(normalizeWorkflowConcurrency(runConcurrency));
+            if (runningWorkflow.mode === "multi_image_series") {
+                await generateSeriesPromptDrafts();
+                return;
             }
-            return;
-        }
 
-        void startWorkflowImageTask(runningWorkflow, renderedPrompt, { ...inputValues }, [...workflowReferences]);
+            const combinationCount = countBatchCombinations(runningWorkflow, inputValues);
+            const count = Math.max(1, Math.min(10, Number(runningWorkflow.config.count) || 1));
+            if (combinationCount > WORKFLOW_MAX_ACTION_TASKS) {
+                message.error(`单次最多启动 ${WORKFLOW_MAX_ACTION_TASKS} 组任务，当前组合为 ${combinationCount} 组，请减少批量变量值`);
+                return;
+            }
+            if (combinationCount * count > WORKFLOW_MAX_ACTION_IMAGES) {
+                message.error(`单次最多生成 ${WORKFLOW_MAX_ACTION_IMAGES} 张图片，当前为 ${combinationCount} 组 × ${count} 张，请减少组合或数量`);
+                return;
+            }
+            const combinations = expandBatchCombinations(runningWorkflow, inputValues) || [{ ...inputValues }];
+            const baseConfig = effectiveConfigRef.current;
+            const runtime = resolveWorkflowRuntime(runningWorkflow, baseConfig);
+            const runConfig = buildRunConfig(baseConfig, runningWorkflow.config, runtime);
+            if (!isAiConfigReady(runConfig, runtime.model)) {
+                message.warning("请先完成 API 配置");
+                openConfigDialog(true);
+                return;
+            }
+            const activeDedupeKeys = new Set(workflowTasks.filter(isWorkflowTaskActive).map((task) => task.dedupeKey).filter(Boolean));
+            const queueCombinations = combinations.filter(
+                (combo) => !activeDedupeKeys.has(buildWorkflowSingleDedupeKey(runningWorkflow.id, { ...combo }, count, workflowOutputProjectId)),
+            );
+            if (!queueCombinations.length) {
+                message.warning("相同参数的任务正在进行，请勿重复启动");
+                return;
+            }
+            if (combinations.length > 1 || count > 1 || queueCombinations.length > 1) {
+                const totalImages = queueCombinations.length * count;
+                const cost = estimateActionCost(runtime.model, runConfig.channelMode, totalImages);
+                const skipped = combinations.length - queueCombinations.length;
+                const outputProject = workflowOutputProjectId ? canvasProjects.find((project) => project.id === workflowOutputProjectId) : undefined;
+                const confirmed = await confirmBatchSubmit({
+                    title: "确认批量启动工作流",
+                    okText: `确认提交 ${queueCombinations.length} 组`,
+                    lines: [
+                        <span key="workflow">工作流：<b>{runningWorkflow.name}</b></span>,
+                        <span key="count">预计提交：<b>{queueCombinations.length} 组任务 / 共 {totalImages} 张</b>（每组 {count} 张，并发 {normalizeWorkflowConcurrency(runConcurrency)}）</span>,
+                        skipped > 0 ? <span key="skip">另有 {skipped} 组相同参数正在运行，不会重复提交</span> : null,
+                        <span key="cost">预计费用：<b>{cost.text}</b></span>,
+                        <span key="output">输出去向：{outputProject ? `画布项目「${outputProject.title || "未命名画布"}」` : "生图历史（未选择画布项目）"}</span>,
+                    ].filter(Boolean),
+                });
+                if (!confirmed || workflowScopeRef.current !== runScope) return;
+            }
+            let submitted = 0;
+            for (const combo of queueCombinations) {
+                if (workflowScopeRef.current !== runScope) return;
+                const prompt = combinations.length > 1 ? renderWorkflowPrompt(runningWorkflow, combo) : renderedPrompt;
+                const task = startWorkflowImageTask(runningWorkflow, prompt, { ...combo }, [...workflowReferences], count);
+                if (task) submitted += 1;
+            }
+            if (submitted) {
+                message.success(combinations.length > 1 ? `已提交 ${submitted} 组批量任务（共 ${queueCombinations.length} 组新任务，并发 ${normalizeWorkflowConcurrency(runConcurrency)}）` : "工作流任务已开始");
+            } else {
+                message.warning("相同参数的任务正在进行，请勿重复启动");
+            }
+        } catch (error) {
+            if (workflowScopeRef.current === runScope) message.error(error instanceof Error ? error.message : "启动工作流失败");
+        } finally {
+            if (workflowScopeRef.current === runScope) {
+                workflowActionLockRef.current = false;
+                setWorkflowStarting(false);
+            }
+        }
     };
 
     const generateSeriesPromptDrafts = async () => {
-        if (!runningWorkflow) return;
+        const runScope = workflowScopeRef.current;
+        if (!runScope || !runningWorkflow) return;
+        const hasActiveSeriesTasks = seriesDrafts.some((draft) => {
+            if (draft.status === "queued" || draft.status === "running") return true;
+            if (!draft.taskId || !engine) return false;
+            const task = engine.getTask(draft.taskId);
+            return Boolean(task && isWorkflowTaskActive(task));
+        });
+        if (hasActiveSeriesTasks) {
+            message.warning("仍有系列图片在生成中，请等待完成后再重新生成提示词");
+            return;
+        }
+        const sessionToken = seriesDraftLoadRef.current;
         const promptModel = runningWorkflow.seriesConfig.promptModel || effectiveConfig.textModel || effectiveConfig.model;
         const promptChannelId = runningWorkflow.seriesConfig.promptChannelId || effectiveConfig.textChannelId;
         const textConfig = { ...effectiveConfig, model: promptModel, textModel: promptModel, textChannelId: promptChannelId, activeChannelId: promptChannelId, systemPrompt: effectiveConfig.systemPrompts.workflow || effectiveConfig.systemPrompt };
@@ -648,23 +905,84 @@ export function CreativeWorkflowWorkspace({
         try {
             const count = Math.max(1, Math.min(20, Number(runningWorkflow.seriesConfig.targetCount) || Number(runningWorkflow.config.count) || 4));
             const answer = await requestImageQuestion(textConfig, [{ role: "user", content: buildSeriesPromptDraftRequest(runningWorkflow, renderedPrompt, count, inputValues) }], () => {});
-            const drafts = parseSeriesPromptDrafts(answer, count, renderedPrompt);
-            setSeriesDrafts(drafts);
-            message.success("多图提示词已生成，请审核后生成图片");
-            if (runningWorkflow.seriesConfig.reviewRequired === false) {
-                window.setTimeout(() => {
-                    drafts.forEach((draft, index) => void runSeriesDraft(draft, index));
-                }, 0);
+            if (workflowScopeRef.current !== runScope || seriesDraftLoadRef.current !== sessionToken) return;
+            if (engine?.getTasks().some((task) => task.workflowId === runningWorkflow.id && Boolean(task.seriesDraftId) && isWorkflowTaskActive(task))) {
+                message.warning("生成提示词期间已有系列任务开始，已保留当前提示词，请等待任务完成后再重新生成");
+                return;
             }
+            const drafts = parseSeriesPromptDrafts(answer, count, renderedPrompt).slice(0, 20);
+            setSeriesDrafts(drafts);
+            if (runningWorkflow.seriesConfig.reviewRequired === false) {
+                const queueDrafts = drafts.filter((draft) => draft.prompt.trim());
+                if (!queueDrafts.length) {
+                    message.warning("已生成提示词，但没有可提交的内容");
+                    return;
+                }
+                const baseConfig = effectiveConfigRef.current;
+                const runtime = resolveWorkflowRuntime(runningWorkflow, baseConfig);
+                const runConfig = buildRunConfig(baseConfig, runningWorkflow.config, runtime);
+                if (!isAiConfigReady(runConfig, runtime.model)) {
+                    message.warning("提示词已生成，请先完成 API 配置后再生成图片");
+                    openConfigDialog(true);
+                    return;
+                }
+                const cost = estimateActionCost(runtime.model, runConfig.channelMode, queueDrafts.length);
+                const confirmed = await confirmBatchSubmit({
+                    title: "确认提交多图任务",
+                    okText: `确认提交 ${queueDrafts.length} 张`,
+                    lines: [
+                        <span key="workflow">工作流：<b>{runningWorkflow.name}</b></span>,
+                        <span key="count">预计提交：<b>{queueDrafts.length} 条提示词 / 共 {queueDrafts.length} 张</b>（并发 {normalizeWorkflowConcurrency(runConcurrency)}）</span>,
+                        <span key="cost">预计费用：<b>{cost.text}</b></span>,
+                        <span key="note">文本提示词生成费用未计入以上图片费用；取消后可在列表中逐条确认生成</span>,
+                    ],
+                });
+                if (!confirmed) {
+                    if (workflowScopeRef.current === runScope) message.info(`已生成 ${drafts.length} 条提示词，未提交图片生成`);
+                    return;
+                }
+                if (workflowScopeRef.current !== runScope) return;
+                if (!engine) {
+                    message.warning("提示词已生成，任务引擎尚未就绪，请稍后在列表手动生成");
+                    return;
+                }
+                if (workflowScopeRef.current !== runScope || seriesDraftLoadRef.current !== sessionToken) return;
+                await engine.ensureReady();
+                if (workflowScopeRef.current !== runScope || seriesDraftLoadRef.current !== sessionToken) return;
+                engine.setConcurrency(normalizeWorkflowConcurrency(runConcurrency));
+                let submitted = 0;
+                for (let index = 0; index < queueDrafts.length; index += 1) {
+                    if (workflowScopeRef.current !== runScope || seriesDraftLoadRef.current !== sessionToken) return;
+                    const draft = queueDrafts[index];
+                    await runSeriesDraft(draft, Math.max(0, drafts.findIndex((item) => item.id === draft.id)), true);
+                    if (draft.taskId || engine.getTasks().some((task) => task.seriesDraftId === draft.id)) submitted += 1;
+                }
+                if (workflowScopeRef.current !== runScope) return;
+                message.success(`已生成 ${drafts.length} 条提示词并提交 ${submitted} 条生成任务`);
+                return;
+            }
+            message.success("多图提示词已生成，请审核后生成图片");
         } catch (error) {
-            message.error(error instanceof Error ? error.message : "多图提示词生成失败");
+            if (workflowScopeRef.current === runScope) message.error(error instanceof Error ? error.message : "多图提示词生成失败");
         } finally {
-            setSeriesDraftLoading(false);
+            if (workflowScopeRef.current === runScope) setSeriesDraftLoading(false);
         }
     };
 
     const updateSeriesDraft = (id: string, patch: Partial<SeriesPromptDraft>) => {
-        setSeriesDrafts((value) => value.map((item) => (item.id === id ? { ...item, ...patch } : item)));
+        setSeriesDrafts((value) =>
+            value.map((item) => {
+                if (item.id !== id) return item;
+                let next = { ...item, ...patch };
+                if (patch.prompt !== undefined && patch.prompt !== item.prompt) {
+                    const activeTask = item.taskId ? engine?.getTask(item.taskId) : undefined;
+                    if (!activeTask || !isWorkflowTaskActive(activeTask)) {
+                        next = { ...next, status: "draft", taskId: undefined, error: undefined, resultIds: undefined };
+                    }
+                }
+                return next;
+            }),
+        );
     };
 
     const moveSeriesDraft = (id: string, direction: -1 | 1) => {
@@ -679,6 +997,14 @@ export function CreativeWorkflowWorkspace({
     };
 
     const deleteSeriesDraft = (id: string) => {
+        const draft = seriesDrafts.find((item) => item.id === id);
+        if (draft?.taskId) {
+            const task = engine?.getTask(draft.taskId);
+            if (task && isWorkflowTaskActive(task)) {
+                message.warning("该条提示词的任务仍在进行，完成后再删除");
+                return;
+            }
+        }
         setSeriesDrafts((value) => value.filter((item) => item.id !== id));
     };
 
@@ -688,309 +1014,159 @@ export function CreativeWorkflowWorkspace({
             message.warning("请输入要追加的批量要求");
             return;
         }
-        setSeriesDrafts((value) => value.map((item) => ({ ...item, prompt: `${item.prompt.trim()}\n${text}`.trim(), status: item.status === "success" ? "draft" : item.status })));
+        setSeriesDrafts((value) =>
+            value.map((item) => {
+                const task = item.taskId ? engine?.getTask(item.taskId) : undefined;
+                if (task && isWorkflowTaskActive(task)) return item;
+                return { ...item, prompt: `${item.prompt.trim()}\n${text}`.trim(), status: "draft", taskId: undefined, error: undefined, resultIds: undefined };
+            }),
+        );
         setSeriesBatchAppend("");
     };
 
-    const runSeriesDraft = (draft: SeriesPromptDraft, index: number) => {
-        if (!runningWorkflow || draft.status === "running" || !draft.prompt.trim()) return Promise.resolve();
-        updateSeriesDraft(draft.id, { status: "running", error: undefined });
-        return startWorkflowImageTask(runningWorkflow, draft.prompt.trim(), { ...inputValues }, [...workflowReferences], 1, draft.id, draft.title || `第 ${index + 1} 张`, index + 1);
+    const startWorkflowImageTask = (
+        workflow: CreativeWorkflow,
+        promptSnapshot: string,
+        inputSnapshot: Record<string, string>,
+        referencesSnapshot: ReferenceImage[],
+        countOverride?: number,
+        seriesDraftId?: string,
+        seriesTitle?: string,
+        seriesIndex?: number,
+    ): WorkflowTask | null => {
+        if (!engine || !workflowScopeRef.current) return null;
+        const baseConfig = effectiveConfigRef.current;
+        const runtime = resolveWorkflowRuntime(workflow, baseConfig);
+        const model = runtime.model;
+        const runConfig = buildRunConfig(baseConfig, workflow.config, runtime);
+        if (!isAiConfigReady(runConfig, model)) {
+            message.warning("请先完成 API 配置");
+            openConfigDialog(true);
+            return null;
+        }
+        const count = Math.max(1, Math.min(10, Math.floor(Number(countOverride || Number(runConfig.count) || 1))));
+        const executionMode: WorkflowExecutionMode = runConfig.channelMode === "remote" || (runConfig.channelMode === "local" && Boolean(useUserStore.getState().token)) ? "remote" : "local";
+        const generationConfig: WorkflowGenerationConfig = {
+            ...workflow.config,
+            model,
+            imageModel: model,
+            imageChannelId: runtime.channelId,
+            apiMode: runtime.apiMode,
+            count: String(count),
+        };
+        const runSpec: WorkflowRunSpec = { generationConfig, model, apiMode: runtime.apiMode, channelId: runtime.channelId };
+        const logConfig = { ...generationConfig, channelMode: runConfig.channelMode, activeChannelId: runConfig.activeChannelId, imageChannelId: runtime.channelId };
+        const dedupeKey = seriesDraftId
+            ? `series:${workflow.id}:${seriesDraftId}`
+            : buildWorkflowSingleDedupeKey(workflow.id, inputSnapshot, count, workflowOutputProjectId);
+        const input: WorkflowTaskInput = {
+            workflowId: workflow.id,
+            workflowName: workflow.name,
+            prompt: promptSnapshot,
+            inputs: { ...inputSnapshot },
+            references: referencesSnapshot,
+            config: generationConfig,
+            logConfig,
+            model,
+            apiMode: runtime.apiMode,
+            count,
+            executionMode,
+            runSpec,
+            seriesTitle,
+            seriesIndex,
+            seriesDraftId,
+            dedupeKey,
+            outputProjectId: workflowOutputProjectId || undefined,
+            source: "workflow",
+        };
+        const task = engine.enqueue(input);
+        if (!task) {
+            message.warning("相同参数的任务正在进行，请勿重复启动");
+            return null;
+        }
+        return task;
+    };
+
+    const runSeriesDraft = async (draft: SeriesPromptDraft, index: number, internal = false) => {
+        const runScope = workflowScopeRef.current;
+        if (!runScope || !runningWorkflow || !engine || !draft.prompt.trim()) return;
+        if (!internal && (workflowStarting || seriesDraftLoading)) return;
+        if (draft.status === "queued" || draft.status === "running") return;
+        await engine.ensureReady();
+        if (workflowScopeRef.current !== runScope) return;
+        engine.setConcurrency(normalizeWorkflowConcurrency(runConcurrency));
+        const existing = draft.taskId ? engine.getTask(draft.taskId) : undefined;
+        if (existing && existing.seriesDraftId === draft.id) {
+            if (isWorkflowTaskActive(existing)) return;
+            if ((draft.status === "partial" || draft.status === "failed") && existing.children.some((child) => child.status === "failed" && !child.cancelled)) {
+                updateSeriesDraft(draft.id, { status: "queued", error: undefined });
+                if (engine.retryFailed(existing.id)) return;
+            }
+        }
+        const task = startWorkflowImageTask(runningWorkflow, draft.prompt.trim(), { ...inputValues }, [...workflowReferences], 1, draft.id, draft.title || `第 ${index + 1} 张`, index + 1);
+        if (task) updateSeriesDraft(draft.id, { status: "queued", taskId: task.id, error: undefined });
     };
 
     const runAllSeriesDrafts = async () => {
-        if (!runningWorkflow) return;
-        const drafts = activeSeriesDrafts.filter((item) => item.prompt.trim() && item.status !== "running");
+        const runScope = workflowScopeRef.current;
+        if (!runScope || !runningWorkflow || !engine || workflowActionLockRef.current || workflowStarting || seriesDraftLoading) return;
+        const drafts = activeSeriesDrafts.filter((item) => item.prompt.trim() && item.status !== "queued" && item.status !== "running");
         if (!drafts.length) {
             message.warning("没有可生成的提示词");
             return;
         }
-        const concurrency = Math.max(1, Math.min(6, Number(runningWorkflow.seriesConfig.concurrency) || 3));
-        for (let index = 0; index < drafts.length; index += concurrency) {
-            const batch = drafts.slice(index, index + concurrency);
-            await Promise.all(batch.map((draft) => runSeriesDraft(draft, Math.max(0, seriesDrafts.findIndex((item) => item.id === draft.id)))));
-        }
-    };
-
-    const startWorkflowImageTask = (workflow: CreativeWorkflow, promptSnapshot: string, inputSnapshot: Record<string, string>, referencesSnapshot: ReferenceImage[], countOverride?: number, seriesDraftId?: string, seriesTitle?: string, seriesIndex?: number) => {
-        const runtime = resolveWorkflowRuntime(workflow, effectiveConfig);
-        const model = runtime.model;
-        const runConfig = buildRunConfig(effectiveConfig, workflow.config, runtime);
-        if (!isAiConfigReady(runConfig, model)) {
+        const baseConfig = effectiveConfigRef.current;
+        const runtime = resolveWorkflowRuntime(runningWorkflow, baseConfig);
+        const runConfig = buildRunConfig(baseConfig, runningWorkflow.config, runtime);
+        if (!isAiConfigReady(runConfig, runtime.model)) {
             message.warning("请先完成 API 配置");
             openConfigDialog(true);
             return;
         }
-
-        const startedAt = Date.now();
-        const performanceStartedAt = performance.now();
-        const count = Math.max(1, Math.min(10, countOverride || Number(runConfig.count) || 1));
-        const taskId = nanoid();
-        const taskConfig = { ...workflow.config, model, imageModel: model, imageChannelId: runtime.channelId, apiMode: runtime.apiMode, count: String(count) };
-        onWorkflowTaskStarted?.({
-            taskId,
-            workflowId: workflow.id,
-            workflowName: workflow.name,
-            prompt: promptSnapshot,
-            inputs: inputSnapshot,
-            references: referencesSnapshot,
-            model,
-            apiMode: runtime.apiMode,
-            config: taskConfig,
-            count,
-            startedAt,
-        });
-        setWorkflowTasks((value) => [
-            {
-                id: taskId,
-                status: "running",
-                workflowId: workflow.id,
-                workflowName: workflow.name,
-                prompt: promptSnapshot,
-                inputs: inputSnapshot,
-                references: referencesSnapshot,
-                model,
-                apiMode: runtime.apiMode,
-                config: taskConfig,
-                count,
-                startedAt,
-                images: [],
-                seriesTitle,
-                seriesIndex,
-            },
-            ...value,
-        ]);
-        message.success(seriesTitle ? `${seriesTitle} 已开始生成` : "工作流任务已开始");
-        if (runConfig.channelMode === "remote" || (runConfig.channelMode === "local" && token)) {
-            return createWorkflowImageTasks({ taskId, workflow, prompt: promptSnapshot, inputSnapshot, references: referencesSnapshot, runConfig, taskConfig, model, count, startedAt, seriesDraftId, seriesTitle, seriesIndex });
-        }
-        return executeWorkflowTask({ taskId, workflow, prompt: promptSnapshot, inputSnapshot, references: referencesSnapshot, runConfig, taskConfig, model, count, startedAt, performanceStartedAt, seriesDraftId, seriesTitle, seriesIndex });
-    };
-
-    const saveWorkflowTaskLog = async (log: ImageHistoryLog) => {
-        await imageLogStore.setItem(log.id, serializeHistoryLog(log));
-        if (token) await saveImageGenerationLogs(token, [serializeHistoryLog(log)]).catch(() => undefined);
-    };
-
-    const createWorkflowImageTasks = async ({
-        taskId,
-        workflow,
-        prompt,
-        inputSnapshot,
-        references,
-        runConfig,
-        taskConfig,
-        model,
-        count,
-        startedAt,
-        seriesDraftId,
-        seriesTitle,
-        seriesIndex,
-    }: {
-        taskId: string;
-        workflow: CreativeWorkflow;
-        prompt: string;
-        inputSnapshot: Record<string, string>;
-        references: ReferenceImage[];
-        runConfig: AiConfig;
-        taskConfig: WorkflowGenerationConfig;
-        model: string;
-        count: number;
-        startedAt: number;
-        seriesDraftId?: string;
-        seriesTitle?: string;
-        seriesIndex?: number;
-    }) => {
-        const category = await ensureWorkflowCategory(workflow.name);
-        const taskLogs = Array.from({ length: count }, (_, index) => {
-            const id = nanoid();
-            const clientTaskId = `client_workflow_image_task_${taskId}_${index}`;
-            return buildImageHistoryLog({
-                id,
-                workflow,
-                prompt,
-                config: { ...taskConfig, channelMode: runConfig.channelMode, activeChannelId: runConfig.activeChannelId },
-                model,
-                images: [],
-                durationMs: 0,
-                inputs: inputSnapshot,
-                references,
-                categoryIds: category ? [category.id] : [],
-                seriesTitle,
-                seriesIndex,
-                status: "生成中",
-                task: { id: clientTaskId, status: "queued", progress: 0, source: "workflow", source_id: id, createdAt: startedAt.toString(), created_at: startedAt.toString() },
-            });
-        });
-        const settled = await Promise.allSettled(
-            taskLogs.map(async (log, index) => {
-                try {
-                    const task = await createCanvasImageTask({ ...runConfig, seedIndex: index, seedCount: count, count: "1" }, prompt, references, { source: "workflow", sourceId: log.id, clientTaskId: log.task?.id || `${taskId}:${index}` });
-                    await saveWorkflowTaskLog({ ...log, task, lastPolledAt: Date.now() });
-                } catch (error) {
-                    const messageText = error instanceof Error ? error.message : "工作流图片任务创建失败";
-                    await saveWorkflowTaskLog({ ...log, status: "失败", durationMs: Date.now() - startedAt, failCount: 1, errors: [messageText], lastPolledAt: Date.now() });
-                    throw error;
-                }
-            }),
-        );
-        onGenerationLogSaved?.();
-        const createdCount = settled.filter((item) => item.status === "fulfilled").length;
-        if (!createdCount) {
-            const messageText = "工作流图片任务创建失败";
-            if (seriesDraftId) updateSeriesDraft(seriesDraftId, { status: "failed", error: messageText });
-            setWorkflowTasks((value) => value.map((task) => (task.id === taskId ? { ...task, status: "failed", endedAt: Date.now(), durationMs: Date.now() - startedAt, error: messageText } : task)));
-            onWorkflowTaskFailure?.({ taskId, error: messageText, durationMs: Date.now() - startedAt, endedAt: Date.now() });
-            message.error(messageText);
-            return;
-        }
-        message.success(`已创建 ${createdCount} 个工作流图片任务`);
-    };
-
-    const executeWorkflowTask = async ({
-        taskId,
-        workflow,
-        prompt,
-        inputSnapshot,
-        references,
-        runConfig,
-        taskConfig,
-        model,
-        count,
-        startedAt,
-        performanceStartedAt,
-        seriesDraftId,
-        seriesTitle,
-        seriesIndex,
-    }: {
-        taskId: string;
-        workflow: CreativeWorkflow;
-        prompt: string;
-        inputSnapshot: Record<string, string>;
-        references: ReferenceImage[];
-        runConfig: AiConfig;
-        taskConfig: WorkflowGenerationConfig;
-        model: string;
-        count: number;
-        startedAt: number;
-        performanceStartedAt: number;
-        seriesDraftId?: string;
-        seriesTitle?: string;
-        seriesIndex?: number;
-    }) => {
+        workflowActionLockRef.current = true;
+        setWorkflowStarting(true);
         try {
-            const images = await Promise.all(Array.from({ length: count }, () => (references.length ? requestEdit({ ...runConfig, count: "1" }, prompt, references) : requestGeneration({ ...runConfig, count: "1" }, prompt))));
-            const flattened = images.flat();
-            if (!flattened.length) throw new Error("接口没有返回图片");
-            const durationMs = performance.now() - performanceStartedAt;
-            const storedImages = await Promise.all(
-                flattened.map(async (image) => {
-                    const meta = await readImageMeta(image.dataUrl);
-                    return {
-                        id: image.id,
-                        dataUrl: image.dataUrl,
-                        displayUrl: image.dataUrl,
-                        storageKey: "",
-                        durationMs,
-                        width: meta.width,
-                        height: meta.height,
-                        bytes: getDataUrlByteSize(image.dataUrl),
-                        mimeType: meta.mimeType,
-                    };
-                }),
-            );
-            const category = await ensureWorkflowCategory(workflow.name);
-            const log = buildImageHistoryLog({
-                workflow,
-                prompt,
-                config: taskConfig,
-                model,
-                images: storedImages,
-                durationMs,
-                inputs: inputSnapshot,
-                references,
-                categoryIds: category ? [category.id] : [],
-                seriesTitle,
-                seriesIndex,
+            const cost = estimateActionCost(runtime.model, runConfig.channelMode, drafts.length);
+            const confirmed = await confirmBatchSubmit({
+                title: "确认提交多图任务",
+                okText: `确认提交 ${drafts.length} 张`,
+                lines: [
+                    <span key="workflow">工作流：<b>{runningWorkflow.name}</b></span>,
+                    <span key="count">预计提交：<b>{drafts.length} 条提示词 / 共 {drafts.length} 张</b>（并发 {normalizeWorkflowConcurrency(runConcurrency)}，超出自动排队）</span>,
+                    <span key="cost">预计费用：<b>{cost.text}</b></span>,
+                    <span key="note">已成功的图片不会重复生成；取消不会提交任何任务</span>,
+                ],
             });
-            await imageLogStore.setItem(log.id, serializeHistoryLog(log));
-            onGenerationLogSaved?.();
-            const finishedAt = Date.now();
-            setWorkflows((value) => {
-                const next = value.map((item) => (item.id === workflow.id ? { ...item, lastRunAt: finishedAt, updatedAt: finishedAt } : item)).sort((a, b) => b.updatedAt - a.updatedAt);
-                void workflowStore.setItem(WORKFLOW_STORE_KEY, next);
-                return next;
-            });
-            if (token && workflowSyncEnabledRef.current && workflow.editable !== false) void saveUserWorkflow(token, workflowToRecord({ ...workflow, lastRunAt: finishedAt, updatedAt: finishedAt })).catch(() => {});
-            setRunningWorkflow((value) => (value?.id === workflow.id ? { ...value, lastRunAt: finishedAt, updatedAt: finishedAt } : value));
-            const nextResults = storedImages.map((image) => ({
-                id: image.id,
-                workflowId: workflow.id,
-                workflowName: workflow.name,
-                prompt,
-                imageUrl: image.displayUrl,
-                storageKey: image.storageKey,
-                width: image.width,
-                height: image.height,
-                bytes: image.bytes,
-                mimeType: image.mimeType,
-                durationMs,
-                createdAt: finishedAt,
-            }));
-            if (seriesDraftId) {
-                updateSeriesDraft(seriesDraftId, { status: "success", resultIds: nextResults.map((image) => image.id) });
+            if (!confirmed || workflowScopeRef.current !== runScope) return;
+            await engine.ensureReady();
+            if (workflowScopeRef.current !== runScope) return;
+            engine.setConcurrency(normalizeWorkflowConcurrency(runConcurrency));
+            for (let index = 0; index < drafts.length; index += 1) {
+                if (workflowScopeRef.current !== runScope) return;
+                const draft = drafts[index];
+                await runSeriesDraft(draft, Math.max(0, seriesDrafts.findIndex((item) => item.id === draft.id)), true);
             }
-            setWorkflowTasks((value) =>
-                value.map((task) =>
-                    task.id === taskId
-                        ? {
-                              ...task,
-                              status: "success",
-                              endedAt: finishedAt,
-                              durationMs,
-                              images: nextResults,
-                          }
-                        : task,
-                ),
-            );
-            setRunResults((value) => [...nextResults, ...value]);
-            onWorkflowTaskSuccess?.({ taskId, images: nextResults, durationMs, endedAt: finishedAt });
-            if (nextResults.length) {
-                postWorkflowImages(
-                    nextResults.map((image) => ({
-                        imageUrl: image.displayUrl,
-                        storageKey: image.storageKey,
-                        prompt: image.prompt,
-                        workflowName: image.workflowName,
-                        width: image.width,
-                        height: image.height,
-                    })),
-                );
-            }
-            message.success("工作流运行完成，结果已写入生图历史");
+            if (workflowScopeRef.current !== runScope) return;
+            message.success(`已提交 ${drafts.length} 条提示词，并发 ${normalizeWorkflowConcurrency(runConcurrency)}（超出部分自动排队）`);
         } catch (error) {
-            const finishedAt = Date.now();
-            const messageText = error instanceof Error ? error.message : "工作流运行失败";
-            if (seriesDraftId) {
-                updateSeriesDraft(seriesDraftId, { status: "failed", error: messageText });
+            if (workflowScopeRef.current === runScope) message.error(error instanceof Error ? error.message : "提交多图任务失败");
+        } finally {
+            if (workflowScopeRef.current === runScope) {
+                workflowActionLockRef.current = false;
+                setWorkflowStarting(false);
             }
-            setWorkflowTasks((value) =>
-                value.map((task) =>
-                    task.id === taskId
-                        ? {
-                              ...task,
-                              status: "failed",
-                              endedAt: finishedAt,
-                              durationMs: finishedAt - startedAt,
-                              error: messageText,
-                          }
-                        : task,
-                ),
-            );
-            onWorkflowTaskFailure?.({ taskId, error: messageText, durationMs: finishedAt - startedAt, endedAt: finishedAt });
-            message.error(messageText);
         }
     };
+
+    if (!hydrated) {
+        return (
+            <main className={`${embedded ? "h-full" : "h-full overflow-y-auto bg-stone-50 p-4 dark:bg-stone-950"} text-stone-950 dark:text-stone-50`}>
+                <div className="flex h-full min-h-60 items-center justify-center">
+                    <Spin />
+                </div>
+            </main>
+        );
+    }
 
     return (
         <main className={`${embedded ? "h-full" : "h-full overflow-y-auto bg-stone-50 p-4 dark:bg-stone-950"} text-stone-950 dark:text-stone-50`}>
@@ -1045,17 +1221,34 @@ export function CreativeWorkflowWorkspace({
                                 <Tag className="m-0">{workflowTasks.length} 个</Tag>
                                 {runningTaskCount ? (
                                     <Tag className="m-0" color="processing">
-                                        {runningTaskCount} 运行中
+                                        {runningTaskCount} 在途
                                     </Tag>
                                 ) : null}
                             </div>
-                            <Button size="small" onClick={() => setWorkflowTasks((value) => value.filter((task) => task.status === "running"))}>
+                            <Button size="small" onClick={() => engine?.pruneCompleted()}>
                                 清理已完成
                             </Button>
                         </div>
                         <div className="grid grid-cols-1 gap-3 lg:grid-cols-2 2xl:grid-cols-3">
                             {workflowTasks.map((task) => (
-                                <WorkflowTaskCard key={task.id} task={task} now={now} onCopyPrompt={() => void navigator.clipboard.writeText(task.prompt)} onDownload={(image, index) => saveAs(image.imageUrl, `workflow-task-${index + 1}.png`)} />
+                                <WorkflowTaskCard
+                                    key={task.id}
+                                    task={task}
+                                    now={now}
+                                    projectOptions={canvasProjectOptions}
+                                    onCopyPrompt={() => void navigator.clipboard.writeText(task.prompt)}
+                                    onDownload={(image, index) => saveAs(image.imageUrl, `workflow-task-${index + 1}.png`)}
+                                    onRetryFailed={() => {
+                                        if (!engine?.retryFailed(task.id)) message.warning("当前任务没有可补跑的失败项，或在途任务尚未结束");
+                                    }}
+                                    onRedeliver={(projectId) => {
+                                        if (!engine?.resendTaskImages(task.id, projectId)) {
+                                            message.warning("没有可重送的原图，或任务仍在进行中");
+                                            return;
+                                        }
+                                        message.success("已将原图排队投送到画布，等待目标画布接收后回填");
+                                    }}
+                                />
                             ))}
                         </div>
                     </section>
@@ -1299,10 +1492,28 @@ export function CreativeWorkflowWorkspace({
                             </div>
                             {runningWorkflow.mode !== "multi_image_series" && batchComboCount > 1 ? (
                                 <div className="rounded-md border border-blue-200 bg-blue-50 px-3 py-2 text-xs text-blue-600 dark:border-blue-900 dark:bg-blue-950 dark:text-blue-300">
-                                    检测到批量变量：将生成 <b>{batchComboCount}</b> 张图（{batchComboCount} 组组合）
+                                    检测到批量变量：将提交 <b>{batchComboCount}</b> 组任务，每组 {Math.max(1, Math.min(10, Number(runningWorkflow.config.count) || 1))} 张（单次上限 {WORKFLOW_MAX_ACTION_TASKS} 组 / {WORKFLOW_MAX_ACTION_IMAGES} 张）
                                 </div>
                             ) : null}
-                            <Button block type="primary" size="large" loading={seriesDraftLoading} icon={runningWorkflow.mode === "multi_image_series" ? <Layers3 className="size-4" /> : <Play className="size-4" />} onClick={() => void runWorkflow()}>
+                            <div className="grid grid-cols-2 gap-2">
+                                <label className="block space-y-1 text-xs text-stone-500 dark:text-stone-400">
+                                    <span>并发（1-6，全局排队）</span>
+                                    <Input value={runConcurrency} onChange={(event) => setRunConcurrency(event.target.value)} onBlur={() => setRunConcurrency(String(normalizeWorkflowConcurrency(runConcurrency)))} />
+                                </label>
+                                <label className="block space-y-1 text-xs text-stone-500 dark:text-stone-400">
+                                    <span>生成后投递到画布（可选）</span>
+                                    <Select
+                                        allowClear
+                                        className="w-full"
+                                        placeholder="不投递，仅留在工作流"
+                                        value={workflowOutputProjectId || undefined}
+                                        onChange={(value) => setWorkflowOutputProjectId(value || null)}
+                                        options={canvasProjects.map((project) => ({ value: project.id, label: project.title || "未命名画布" }))}
+                                    />
+                                </label>
+                            </div>
+                            <p className="text-xs text-stone-500 dark:text-stone-400">只向这里显式选择的画布项目投递结果；未选择时不会向任何画布广播。任务内部区分「提交中 / 远端执行中 / 本地生成中 / 排队」，云端任务占用并发槽直到完成，避免重复发单。结果队列与画布回填分开显示：已排队只表示进入待领取队列，画布实际回填后才显示已回填。</p>
+                            <Button block type="primary" size="large" loading={seriesDraftLoading || workflowStarting} icon={runningWorkflow.mode === "multi_image_series" ? <Layers3 className="size-4" /> : <Play className="size-4" />} onClick={() => void runWorkflow()}>
                                 {runningWorkflow.mode === "multi_image_series" ? "生成提示词" : "启动任务"}
                             </Button>
                         </div>
@@ -1331,10 +1542,10 @@ export function CreativeWorkflowWorkspace({
                                             <Tag className="m-0">{seriesDrafts.length} 条</Tag>
                                         </div>
                                         <div className="flex gap-2">
-                                            <Button size="small" loading={seriesDraftLoading} onClick={() => void generateSeriesPromptDrafts()}>
+                                            <Button size="small" loading={seriesDraftLoading} disabled={workflowStarting} onClick={() => void generateSeriesPromptDrafts()}>
                                                 重新生成
                                             </Button>
-                                            <Button size="small" type="primary" disabled={!activeSeriesDrafts.length} onClick={() => void runAllSeriesDrafts()}>
+                                            <Button size="small" type="primary" disabled={!activeSeriesDrafts.length || workflowStarting || seriesDraftLoading} onClick={() => void runAllSeriesDrafts()}>
                                                 全部生成
                                             </Button>
                                         </div>
@@ -1390,7 +1601,7 @@ export function CreativeWorkflowWorkspace({
                         className="w-full"
                         value={workflowCanvasProjectId || undefined}
                         onChange={(value) => setWorkflowCanvasProjectId(value || null)}
-                        options={useCanvasStore.getState().projects.map((project) => ({ value: project.id, label: project.title }))}
+                        options={canvasProjects.map((project) => ({ value: project.id, label: project.title || "未命名画布" }))}
                     />
                     {workflowCanvasProjectId ? (
                         <CanvasImageNodeGrid projectId={workflowCanvasProjectId} onPick={(nodeId) => importCanvasProjectNodeAsReference(workflowCanvasProjectId, nodeId)} />
@@ -1407,7 +1618,69 @@ export function CreativeWorkflowWorkspace({
 
 function CanvasImageNodeGrid({ projectId, onPick }: { projectId: string; onPick: (nodeId: string) => void }) {
     const project = useCanvasStore((state) => state.projects.find((item) => item.id === projectId));
-    const imageNodes = (project?.nodes || []).filter(
+    const loadProjectContent = useCanvasStore((state) => state.loadProjectContent);
+    const [loading, setLoading] = useState(false);
+    const [loadFailed, setLoadFailed] = useState(false);
+    const [retryNonce, setRetryNonce] = useState(0);
+    const needsContent = Boolean(project) && project?.contentLoaded === false;
+
+    useEffect(() => {
+        if (!needsContent) {
+            setLoading(false);
+            setLoadFailed(false);
+            return;
+        }
+        let cancelled = false;
+        setLoading(true);
+        setLoadFailed(false);
+        void loadProjectContent(projectId)
+            .then((loaded) => {
+                if (cancelled) return;
+                // 列表接口只回传摘要：内容没拉回来时不能显示“没有图片节点”，否则会被误判成空画布。
+                if (!loaded || loaded.contentLoaded === false) {
+                    setLoadFailed(true);
+                    setLoading(false);
+                }
+            })
+            .catch(() => {
+                if (cancelled) return;
+                setLoadFailed(true);
+                setLoading(false);
+            })
+            .finally(() => {
+                if (!cancelled) setLoading(false);
+            });
+        return () => {
+            cancelled = true;
+        };
+    }, [loadProjectContent, needsContent, projectId, retryNonce]);
+
+    if (!project) {
+        return (
+            <div className="rounded-md border border-dashed border-stone-300 py-6 text-center text-xs text-stone-500 dark:border-stone-800">
+                画布项目不存在
+            </div>
+        );
+    }
+    if (loading || needsContent) {
+        if (loadFailed) {
+            return (
+                <div className="flex flex-col items-center gap-2 rounded-md border border-dashed border-stone-300 py-6 text-center text-xs text-stone-500 dark:border-stone-800">
+                    <span>画布内容加载失败</span>
+                    <Button size="small" onClick={() => setRetryNonce((value) => value + 1)}>
+                        重试
+                    </Button>
+                </div>
+            );
+        }
+        return (
+            <div className="flex items-center justify-center gap-2 rounded-md border border-dashed border-stone-300 py-6 text-center text-xs text-stone-500 dark:border-stone-800">
+                <Spin size="small" />
+                正在加载画布内容...
+            </div>
+        );
+    }
+    const imageNodes = (project.nodes || []).filter(
         (node) => (node.type === CanvasNodeType.Image || node.type === CanvasNodeType.Panorama) && Boolean(node.metadata?.content),
     );
     if (!imageNodes.length) {
@@ -1478,13 +1751,58 @@ function WorkflowCard({ workflow, onRun, onEdit, onCopy, onDelete }: { workflow:
     );
 }
 
-function WorkflowTaskCard({ task, now, onCopyPrompt, onDownload }: { task: WorkflowTask; now: number; onCopyPrompt: () => void; onDownload: (image: WorkflowRunResult, index: number) => void }) {
-    const elapsedMs = task.status === "running" ? now - task.startedAt : task.durationMs || (task.endedAt || task.startedAt) - task.startedAt;
-    const statusView = {
-        running: { label: "运行中", color: "processing", icon: <LoaderCircle className="size-4 animate-spin" /> },
-        success: { label: "成功", color: "success", icon: <CheckCircle2 className="size-4" /> },
-        failed: { label: "失败", color: "error", icon: <AlertCircle className="size-4" /> },
-    }[task.status];
+function WorkflowTaskCard({
+    task,
+    now,
+    projectOptions,
+    onCopyPrompt,
+    onDownload,
+    onRetryFailed,
+    onRedeliver,
+}: {
+    task: WorkflowTask;
+    now: number;
+    projectOptions: Array<{ value: string; label: string }>;
+    onCopyPrompt: () => void;
+    onDownload: (image: WorkflowRunResult, index: number) => void;
+    onRetryFailed: () => void;
+    onRedeliver: (projectId: string) => void;
+}) {
+    const active = isWorkflowTaskActive(task);
+    const elapsedMs = active ? now - task.startedAt : task.durationMs || (task.endedAt || task.startedAt) - task.startedAt;
+    const queuedCount = task.children.filter((child) => child.status === "queued").length;
+    const submittingCount = task.children.filter((child) => child.status === "submitting").length;
+    const localActiveCount = task.executionMode === "local" ? submittingCount : 0;
+    const remoteRunningCount = task.executionMode === "remote" ? task.children.filter((child) => child.status === "running").length : 0;
+    const retryableFailed = task.children.filter((child) => child.status === "failed" && !child.cancelled).length;
+    const statusView =
+        task.status === "queued"
+            ? { label: "排队中", color: "default", icon: <LoaderCircle className="size-4" /> }
+            : task.status === "running"
+              ? {
+                    label: task.executionMode === "remote" ? (remoteRunningCount ? "远端执行中" : "提交中") : "本地生成中",
+                    color: "processing",
+                    icon: <LoaderCircle className="size-4 animate-spin" />,
+                }
+              : task.status === "partial"
+                ? { label: "部分成功", color: "warning", icon: <AlertCircle className="size-4" /> }
+                : task.status === "success"
+                  ? { label: "成功", color: "success", icon: <CheckCircle2 className="size-4" /> }
+                  : { label: "失败", color: "error", icon: <AlertCircle className="size-4" /> };
+    const [resendProjectId, setResendProjectId] = useState(task.outputProjectId || "");
+    const currentImageIds = new Set(task.images.map((image) => image.id));
+    const currentDeliveries = (task.deliveries || []).filter((delivery) => currentImageIds.has(delivery.imageId));
+    const deliveryGroups = new Map<string, { total: number; queued: number; delivered: number }>();
+    currentDeliveries.forEach((delivery) => {
+        const group = deliveryGroups.get(delivery.projectId) || { total: 0, queued: 0, delivered: 0 };
+        group.total += 1;
+        if (delivery.status === "delivered") group.delivered += 1;
+        else group.queued += 1;
+        deliveryGroups.set(delivery.projectId, group);
+    });
+    const projectName = (projectId: string) => projectOptions.find((project) => project.value === projectId)?.label || "未知画布";
+    const deliveryProjectIds = Array.from(new Set([...(task.outputProjectId ? [task.outputProjectId] : []), ...Array.from(deliveryGroups.keys())]));
+    const selectedProjectHasDelivery = Boolean(resendProjectId && currentDeliveries.some((delivery) => delivery.projectId === resendProjectId));
 
     return (
         <article className="overflow-hidden rounded-lg border border-stone-200 bg-white dark:border-stone-800 dark:bg-stone-900">
@@ -1500,7 +1818,27 @@ function WorkflowTaskCard({ task, now, onCopyPrompt, onDownload }: { task: Workf
                         </Tag>
                         <Tag className="m-0">{formatDuration(elapsedMs)}</Tag>
                         <Tag className="m-0">{formatDate(task.startedAt)}</Tag>
+                        <Tag className="m-0">{task.executionMode === "remote" ? "云端任务" : "本地直连"}</Tag>
+                        {deliveryProjectIds.length ? deliveryProjectIds.map((projectId) => {
+                            const group = deliveryGroups.get(projectId);
+                            if (!group || !group.total) {
+                                if (active) return <Tag key={projectId} className="m-0" color="blue">生成后投递 · {projectName(projectId)}</Tag>;
+                                if (!task.images.length) return <Tag key={projectId} className="m-0">无结果可投递</Tag>;
+                                return <Tag key={projectId} className="m-0" color="blue">待投递 · {projectName(projectId)}</Tag>;
+                            }
+                            if (group.queued > 0 && group.delivered > 0) return <Tag key={projectId} className="m-0" color="gold">已排队 {group.queued}/{group.total} · {projectName(projectId)}（其余已回填）</Tag>;
+                            if (group.queued > 0) return <Tag key={projectId} className="m-0" color="gold">已排队 · {projectName(projectId)}（等待画布回填）</Tag>;
+                            return <Tag key={projectId} className="m-0" color="green">已回填 · {projectName(projectId)}</Tag>;
+                        }) : <Tag className="m-0">仅留在工作流</Tag>}
                     </div>
+                    {active ? (
+                        <div className="mt-1 flex flex-wrap gap-1">
+                            {submittingCount ? <Tag className="m-0 text-[10px]">提交中 {submittingCount}</Tag> : null}
+                            {remoteRunningCount ? <Tag className="m-0 text-[10px]">远端执行中 {remoteRunningCount}</Tag> : null}
+                            {localActiveCount ? <Tag className="m-0 text-[10px]">本地生成中 {localActiveCount}</Tag> : null}
+                            {queuedCount ? <Tag className="m-0 text-[10px]">排队 {queuedCount}</Tag> : null}
+                        </div>
+                    ) : null}
                 </div>
                 <Button size="small" icon={<Copy className="size-3.5" />} onClick={onCopyPrompt}>
                     复制提示词
@@ -1514,6 +1852,7 @@ function WorkflowTaskCard({ task, now, onCopyPrompt, onDownload }: { task: Workf
                     <Tag className="m-0 text-[10px]">{task.config.size || "auto"}</Tag>
                     <Tag className="m-0 text-[10px]">{task.config.quality || "auto"}</Tag>
                     <Tag className="m-0 text-[10px]">{task.count} 张</Tag>
+                    <Tag className="m-0 text-[10px]">成功 {task.children.filter((child) => child.status === "success").length}/{task.children.length}</Tag>
                     {task.apiMode !== "chat" && task.config.streamImages ? <Tag className="m-0 text-[10px]">流式 {task.config.streamPartialImages || "1"}</Tag> : null}
                 </div>
                 {Object.keys(task.inputs).length ? (
@@ -1543,8 +1882,35 @@ function WorkflowTaskCard({ task, now, onCopyPrompt, onDownload }: { task: Workf
                             </div>
                         ))}
                     </div>
-                ) : task.status === "running" ? (
-                    <div className="flex h-28 items-center justify-center rounded-md border border-dashed border-stone-300 text-sm text-stone-500 dark:border-stone-800">生成中 {formatDuration(elapsedMs)}</div>
+                ) : active ? (
+                    <div className="flex h-28 items-center justify-center rounded-md border border-dashed border-stone-300 text-sm text-stone-500 dark:border-stone-800">
+                        {task.executionMode === "remote" ? (remoteRunningCount ? "云端生成中" : "提交中") : "生成中"} {formatDuration(elapsedMs)}
+                    </div>
+                ) : null}
+                {retryableFailed && !active ? (
+                    <div className="flex justify-end">
+                        <Button size="small" onClick={onRetryFailed}>
+                            补跑失败项（成功结果保留）
+                        </Button>
+                    </div>
+                ) : null}
+                {!active && task.images.length ? (
+                    <div className="space-y-1.5 rounded-md border border-stone-200 p-2 dark:border-stone-800">
+                        <div className="flex flex-wrap items-center gap-2">
+                            <Select
+                                size="small"
+                                className="min-w-44 flex-1"
+                                placeholder="选择要投送的画布项目"
+                                value={resendProjectId || undefined}
+                                onChange={(value) => setResendProjectId(value || "")}
+                                options={projectOptions}
+                            />
+                            <Button size="small" icon={<Send className="size-3.5" />} disabled={!resendProjectId} onClick={() => onRedeliver(resendProjectId)}>
+                                {selectedProjectHasDelivery ? "重送原图" : "投送到画布"}
+                            </Button>
+                        </div>
+                        <p className="text-[11px] text-stone-500 dark:text-stone-400">只重送已有原图，不重新生成、不扣费；同一张图重复补送按原图 ID 去重。</p>
+                    </div>
                 ) : null}
             </div>
         </article>
@@ -1576,7 +1942,9 @@ function SeriesPromptDraftCard({
 }) {
     const statusView = {
         draft: { label: "待生成", color: undefined },
+        queued: { label: "排队中", color: "default" },
         running: { label: "生成中", color: "processing" },
+        partial: { label: "部分成功", color: "warning" },
         success: { label: "已完成", color: "success" },
         failed: { label: "失败", color: "error" },
     }[draft.status];
@@ -1590,12 +1958,12 @@ function SeriesPromptDraftCard({
                     <Button size="small" disabled={isFirst} icon={<ArrowUp className="size-3.5" />} onClick={onMoveUp} />
                     <Button size="small" disabled={isLast} icon={<ArrowDown className="size-3.5" />} onClick={onMoveDown} />
                     <Button size="small" danger icon={<Trash2 className="size-3.5" />} onClick={onDelete} />
-                    <Button size="small" type="primary" loading={draft.status === "running"} disabled={draft.status === "success"} icon={<Play className="size-3.5" />} onClick={onGenerate}>
-                        生成
+                    <Button size="small" type="primary" loading={draft.status === "running" || draft.status === "queued"} disabled={draft.status === "success"} icon={<Play className="size-3.5" />} onClick={onGenerate}>
+                        {draft.status === "failed" || draft.status === "partial" ? "补跑失败项" : "生成"}
                     </Button>
                 </div>
             </div>
-            <Input.TextArea value={draft.prompt} autoSize={{ minRows: 3, maxRows: 7 }} onChange={(event) => onChange({ prompt: event.target.value, status: draft.status === "success" ? "draft" : draft.status })} />
+            <Input.TextArea value={draft.prompt} autoSize={{ minRows: 3, maxRows: 7 }} disabled={draft.status === "running" || draft.status === "queued"} onChange={(event) => onChange({ prompt: event.target.value, status: draft.status === "success" ? "draft" : draft.status })} />
             {draft.error ? <div className="mt-2 rounded-md bg-red-100 px-2.5 py-1.5 text-xs text-red-600 dark:bg-red-950/40 dark:text-red-300">{draft.error}</div> : null}
         </article>
     );
@@ -2004,6 +2372,22 @@ function renderWorkflowPrompt(workflow: CreativeWorkflow, values: Record<string,
  * 例：产品名="头饰A|头饰B", 佩戴位="头顶|侧边" -> 4 组组合
  * 返回 null 表示没有多值（单组），返回数组表示 N 组 inputValues。
  */
+function countBatchCombinations(workflow: CreativeWorkflow, values: Record<string, string>): number {
+    let total = 1;
+    for (const variable of workflow.variables) {
+        if (variable.type === "boolean") continue;
+        const raw = String(values[variable.key] ?? variable.defaultValue ?? "");
+        if (!raw.includes("|")) continue;
+        const options = raw.split("|").map((item) => item.trim()).filter(Boolean);
+        if (options.length > 1) {
+            total *= options.length;
+            // 只用于上限拦截与界面提示，超过 99 万后无需继续精确累乘。
+            if (total > 999999) return total;
+        }
+    }
+    return total;
+}
+
 function expandBatchCombinations(workflow: CreativeWorkflow, values: Record<string, string>): Record<string, string>[] | null {
     const multiVars: { key: string; options: string[] }[] = [];
     for (const variable of workflow.variables) {
@@ -2022,6 +2406,8 @@ function expandBatchCombinations(workflow: CreativeWorkflow, values: Record<stri
         for (const combo of combinations) {
             for (const option of options) {
                 next.push({ ...combo, [key]: option });
+                // 兜底保护：任何调用方都不应把这个函数变成无上限笛卡尔积（上限检查在 runWorkflow 中先做）。
+                if (next.length > WORKFLOW_MAX_ACTION_TASKS) return next;
             }
         }
         combinations = next;
@@ -2099,18 +2485,20 @@ function extractJSONText(content: string) {
     return "";
 }
 
-function seriesDraftStorageKey(workflowId: string) {
-    return `${SERIES_DRAFT_STORE_PREFIX}${workflowId}`;
+function seriesDraftStorageKey(scope: string, workflowId: string) {
+    return `${SERIES_DRAFT_STORE_PREFIX}${scope}:${workflowId}`;
 }
 
 function normalizeSeriesDraft(draft: SeriesPromptDraft): SeriesPromptDraft {
+    const status = draft.taskId ? draft.status || "draft" : draft.status === "running" || draft.status === "queued" ? "draft" : draft.status || "draft";
     return {
         id: draft.id || nanoid(),
         title: draft.title || "未命名",
         prompt: draft.prompt || "",
-        status: draft.status === "running" ? "draft" : draft.status || "draft",
+        status,
         error: draft.error,
         resultIds: Array.isArray(draft.resultIds) ? draft.resultIds : [],
+        taskId: draft.taskId,
     };
 }
 
@@ -2151,6 +2539,10 @@ function recordToWorkflow(record: CreativeWorkflowRecord<CreativeWorkflow>): Cre
     });
 }
 
+function buildWorkflowSingleDedupeKey(workflowId: string, inputSnapshot: Record<string, string>, count: number, outputProjectId: string | null | undefined) {
+    return `single:${workflowId}:${JSON.stringify(inputSnapshot)}:${count}:${outputProjectId || "workflow"}`;
+}
+
 function resolveWorkflowRuntime(workflow: CreativeWorkflow, baseConfig: AiConfig) {
     const workflowModel = workflow.config.imageModel || workflow.config.model;
     const fallbackModel = baseConfig.imageModel || baseConfig.model;
@@ -2184,86 +2576,6 @@ function buildRunConfig(baseConfig: AiConfig, workflowConfig: WorkflowGeneration
         apiMode: runtime.apiMode,
         systemPrompt: workflowConfig.systemPrompt || baseConfig.systemPrompts.workflow || baseConfig.systemPrompt,
         count: workflowConfig.count || "1",
-    };
-}
-
-function buildImageHistoryLog({
-    id,
-    workflow,
-    prompt,
-    config,
-    model,
-    images,
-    durationMs,
-    inputs,
-    references,
-    categoryIds,
-    seriesTitle,
-    seriesIndex,
-    status = "成功",
-    task,
-    lastPolledAt,
-}: {
-    id?: string;
-    workflow: CreativeWorkflow;
-    prompt: string;
-    config: ImageHistoryLog["config"];
-    model: string;
-    images: ImageHistoryLog["images"];
-    durationMs: number;
-    inputs: Record<string, unknown>;
-    references: ReferenceImage[];
-    categoryIds: string[];
-    seriesTitle?: string;
-    seriesIndex?: number;
-    status?: ImageHistoryLog["status"];
-    task?: CanvasImageTask;
-    lastPolledAt?: number;
-}): ImageHistoryLog {
-    return {
-        id: id || nanoid(),
-        createdAt: Date.now(),
-        title: seriesTitle ? `${workflow.name} · ${seriesTitle}` : workflow.name,
-        prompt,
-        time: new Date().toLocaleString("zh-CN", { hour12: false }),
-        model,
-        config,
-        references,
-        durationMs,
-        successCount: status === "成功" ? images.length : 0,
-        failCount: status === "失败" ? 1 : 0,
-        imageCount: status === "生成中" ? 0 : images.length,
-        size: config.size,
-        quality: config.quality,
-        status,
-        images,
-        thumbnails: images.map((image) => image.dataUrl),
-        errors: [],
-        categoryIds,
-        workflowId: workflow.id,
-        workflowName: workflow.name,
-        workflowInputs: { ...inputs, ...(seriesTitle ? { seriesTitle, seriesIndex } : {}) },
-        task,
-        lastPolledAt,
-    };
-}
-
-async function ensureWorkflowCategory(name: string) {
-    const trimmed = name.trim();
-    if (!trimmed) return null;
-    const categories = (await categoryStore.getItem<GenerationCategory[]>(CATEGORY_STORE_KEY)) || [];
-    const existing = categories.find((item) => item.name === trimmed);
-    if (existing) return existing;
-    const nextCategory = { id: nanoid(), name: trimmed, createdAt: Date.now() };
-    await categoryStore.setItem(CATEGORY_STORE_KEY, [...categories, nextCategory]);
-    return nextCategory;
-}
-
-function serializeHistoryLog(log: ImageHistoryLog): ImageHistoryLog {
-    return {
-        ...log,
-        images: log.images.map((image) => ({ ...image, dataUrl: image.dataUrl?.startsWith("http") ? image.dataUrl : "" })),
-        thumbnails: log.images.map((image) => (image.dataUrl?.startsWith("http") ? image.dataUrl : "")),
     };
 }
 

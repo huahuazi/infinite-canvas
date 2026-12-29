@@ -37,11 +37,11 @@ import { AssetPickerModal, type InsertAssetPayload } from "@/app/(user)/canvas/c
 import { canvasThemes } from "@/lib/canvas-theme";
 import { useImageThumbnailSrc } from "@/hooks/use-image-thumbnail-src";
 import {
-    CreativeWorkflowWorkspace,
     type WorkflowExternalTaskFailure,
     type WorkflowExternalTaskStart,
     type WorkflowExternalTaskSuccess,
 } from "@/components/workflows/creative-workflow-workspace";
+import { WorkflowSuiteSwitcher } from "@/components/workflows/workflow-suite-switcher";
 import { normalizeLocalChannels, useConfigStore, useEffectiveConfig, type AiConfig } from "@/stores/use-config-store";
 import { useThemeStore } from "@/stores/use-theme-store";
 import { nanoid } from "nanoid";
@@ -178,8 +178,16 @@ export default function ImagePage() {
 
     const restorePendingLogResults = (sourceLogs: GenerationLog[]) => {
         const pendingLogs = sourceLogs.filter((log) => log.status === "生成中" && log.task && !log.images.length);
-        if (!pendingLogs.length) return;
-        setResults((value) => mergePendingLogResults(value, pendingLogs));
+        const completedLogs = sourceLogs.filter((log) => log.status !== "生成中");
+        if (!pendingLogs.length && !completedLogs.length) return;
+        setResults((value) => {
+            // 工作流引擎/其他标签页把日志从「生成中」改成成功或失败后，同步移除由旧日志派生的进行中卡片，
+            // 避免工作流外部任务在结果面板留下永远停在 pending 的重复卡片（完成结果由历史日志展示）。
+            const next = completedLogs.length
+                ? value.filter((item) => item.status !== "pending" || !completedLogs.some((log) => imageResultMatchesLog(item, log)))
+                : value;
+            return pendingLogs.length ? mergePendingLogResults(next, pendingLogs) : next;
+        });
     };
 
     const pollPendingLogsOnce = (sourceLogs: GenerationLog[]) => {
@@ -1040,45 +1048,63 @@ export default function ImagePage() {
     const handleWorkflowTaskSuccess = (task: WorkflowExternalTaskSuccess) => {
         setResults((value) => {
             const next = [...value];
-            task.images.forEach((image, index) => {
-                const resultId = createWorkflowResultId(task.taskId, index);
+            const childResults: NonNullable<WorkflowExternalTaskSuccess["childResults"]> = task.childResults?.length
+                ? task.childResults
+                : task.images.map((image, index) => ({ index, status: "success" as const, image, error: undefined }));
+            childResults.forEach((childResult) => {
+                const resultId = createWorkflowResultId(task.taskId, childResult.index);
                 const existingIndex = next.findIndex((item) => item.id === resultId);
-                const nextImage: GeneratedImage = {
-                    id: image.id,
-                    dataUrl: image.imageUrl,
-                    storageKey: image.storageKey,
-                    durationMs: image.durationMs || task.durationMs,
-                    width: image.width,
-                    height: image.height,
-                    bytes: image.bytes,
-                    mimeType: image.mimeType,
-                };
+                const image = childResult.image;
+                if (childResult.status === "success" && image) {
+                    const nextImage: GeneratedImage = {
+                        id: image.id,
+                        dataUrl: image.imageUrl,
+                        storageKey: image.storageKey,
+                        durationMs: image.durationMs || task.durationMs,
+                        width: image.width,
+                        height: image.height,
+                        bytes: image.bytes,
+                        mimeType: image.mimeType,
+                    };
+                    if (existingIndex >= 0) {
+                        next[existingIndex] = { ...next[existingIndex], status: "success", error: undefined, image: nextImage, durationMs: task.durationMs };
+                    } else {
+                        next.unshift({
+                            id: resultId,
+                            status: "success",
+                            createdAt: task.endedAt,
+                            prompt: image.prompt,
+                            model: effectiveConfig.imageModel || effectiveConfig.model,
+                            config: buildGenerationLogConfig(effectiveConfig),
+                            references: [],
+                            image: nextImage,
+                            durationMs: task.durationMs,
+                            workflowId: image.workflowId,
+                            workflowName: image.workflowName,
+                            workflowTaskId: task.taskId,
+                        });
+                    }
+                    return;
+                }
+                // 部分成功时，失败/取消的子任务位置要同步标记失败，不能留在 pending 状态。
                 if (existingIndex >= 0) {
-                    next[existingIndex] = { ...next[existingIndex], status: "success", image: nextImage, durationMs: task.durationMs };
-                } else {
-                    next.unshift({
-                        id: resultId,
-                        status: "success",
-                        createdAt: task.endedAt,
-                        prompt: image.prompt,
-                        model: effectiveConfig.imageModel || effectiveConfig.model,
-                        config: buildGenerationLogConfig(effectiveConfig),
-                        references: [],
-                        image: nextImage,
+                    next[existingIndex] = {
+                        ...next[existingIndex],
+                        status: "failed",
+                        error: childResult.error || "生成失败",
                         durationMs: task.durationMs,
-                        workflowId: image.workflowId,
-                        workflowName: image.workflowName,
-                        workflowTaskId: task.taskId,
-                    });
+                    };
                 }
             });
             return next;
         });
         setResultViewMode("all");
         setActiveResultCategoryId(null);
-        void Promise.all([refreshLogs(), refreshCategories()]).then(() => {
-            setResults((value) => value.filter((item) => item.workflowTaskId !== task.taskId));
-        });
+        void Promise.all([refreshLogs(), refreshCategories()])
+            .then(() => {
+                setResults((value) => value.filter((item) => item.workflowTaskId !== task.taskId));
+            })
+            .catch(() => undefined);
     };
 
     const handleWorkflowTaskFailure = (task: WorkflowExternalTaskFailure) => {
@@ -1242,21 +1268,24 @@ export default function ImagePage() {
                 <WandSparkles className="size-4 text-sky-500 dark:text-sky-300" />
                 工作流
             </button>
-            <Drawer title="创作工作流" placement="right" size="min(1120px, 92vw)" open={workflowDrawerOpen}  onClose={() => setWorkflowDrawerOpen(false)} styles={{ body: { padding: 0 } }} destroyOnHidden={false}>
-                <CreativeWorkflowWorkspace
+            <Drawer title="创作工作流 / 电商套图" placement="right" size="min(1440px, 96vw)" open={workflowDrawerOpen} onClose={() => setWorkflowDrawerOpen(false)} styles={{ body: { padding: 0 } }} destroyOnHidden={false}>
+                <WorkflowSuiteSwitcher
                     embedded
-                    hideTaskList
-                    onWorkflowTaskStarted={handleWorkflowTaskStarted}
-                    onWorkflowTaskSuccess={handleWorkflowTaskSuccess}
-                    onWorkflowTaskFailure={handleWorkflowTaskFailure}
-                    onGenerationLogSaved={() => {
-                        void (async () => {
-                            const nextCategories = await readStoredCategories();
-                            const nextLogs = await readStoredLogs();
-                            setCategories(nextCategories);
-                            setLogs(nextLogs);
-                            await persistImageHistory(nextLogs, nextCategories);
-                        })();
+                    creativeProps={{
+                        embedded: true,
+                        hideTaskList: true,
+                        onWorkflowTaskStarted: handleWorkflowTaskStarted,
+                        onWorkflowTaskSuccess: handleWorkflowTaskSuccess,
+                        onWorkflowTaskFailure: handleWorkflowTaskFailure,
+                        onGenerationLogSaved: () => {
+                            // 工作流引擎已按条同步服务端（queueLog 的 syncRemote），这里只刷新本地视图，避免每条进度日志都整包重传全部历史。
+                            void (async () => {
+                                const nextCategories = await readStoredCategories();
+                                const nextLogs = await readStoredLogs();
+                                setCategories(nextCategories);
+                                setLogs(nextLogs);
+                            })();
+                        },
                     }}
                 />
             </Drawer>

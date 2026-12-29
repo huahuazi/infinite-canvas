@@ -13,7 +13,6 @@ export function useAdminCreditLogs() {
     const { message } = App.useApp();
     const queryClient = useQueryClient();
     const token = useUserStore((state) => state.token);
-    const clearSession = useUserStore((state) => state.clearSession);
     const [keyword, setKeyword] = useState("");
     const [page, setPage] = useState(1);
     const [pageSize, setPageSize] = useState(defaultPageSize);
@@ -47,9 +46,8 @@ export function useAdminCreditLogs() {
         if (query.isError) {
             const errorMessage = query.error instanceof Error ? query.error.message : "读取日志失败";
             message.error(errorMessage);
-            if (errorMessage.includes("未登录") || errorMessage.includes("权限不足") || errorMessage.includes("登录状态无效")) clearSession();
         }
-    }, [clearSession, message, query.error, query.isError]);
+    }, [message, query.error, query.isError]);
 
     const updateFilters = (next: Partial<{ keyword: string; page: number; pageSize: number }>) => {
         const queryState = { keyword, page, pageSize, ...next };

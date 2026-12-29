@@ -14,6 +14,7 @@ import { resolveMediaUrl, uploadMediaFile, uploadRemoteMediaToServer } from "@/s
 import { imageToDataUrl, resolveImageUrl } from "@/services/image-storage";
 import { activeChannelForConfig, buildApiUrl, channelIdForActiveModel, channelProtocolForConfig, directAIProviderForConfig, localChannelForActiveModel, type AiConfig, type VideoElementReference } from "@/stores/use-config-store";
 import { useMediaMirrorStore } from "@/stores/use-media-mirror-store";
+import { authFetch } from "@/services/http-runner";
 import { useUserStore } from "@/stores/use-user-store";
 import type { ReferenceImage } from "@/types/image";
 import type { ReferenceAudio, ReferenceVideo } from "@/types/media";
@@ -336,7 +337,7 @@ async function cacheProtectedGrokVideo(config: AiConfig, model: string, task: Vi
     const url = task.video_url || task.url || "";
     if (!isCompletedVideoStatus(task.status) || task.storageKey || !isGrok2APIVideoConfig(config, model) || !/\/v1\/videos\/[^/]+\/content(?:[?#]|$)/.test(url)) return task;
     const taskId = task.task_id || task.id || task.video_id || "";
-    const response = await fetch(`${aiApiUrl(config, `/videos/${encodeURIComponent(taskId)}/content`)}?model=${encodeURIComponent(model)}`, { headers: aiHeaders(config) });
+    const response = await authFetch(`${aiApiUrl(config, `/videos/${encodeURIComponent(taskId)}/content`)}?model=${encodeURIComponent(model)}`, { headers: aiHeaders(config) });
     if (!response.ok) throw new VideoRequestError(`视频内容下载失败：${response.status}`, task);
     const media = await uploadMediaFile(await response.blob(), "generated-video");
     return { ...task, url: media.url, video_url: media.url, storageKey: media.storageKey };
@@ -351,7 +352,7 @@ async function cacheA6APIVideo(config: AiConfig, model: string, task: VideoRespo
     if (!taskId) return task;
     try {
         // 带上 model：云端代理要靠它定位渠道，本地直连时上游会忽略这个 query。
-        const response = await fetch(`${aiApiUrl(config, `/videos/${encodeURIComponent(taskId)}/content`)}?model=${encodeURIComponent(model)}`, { headers: aiHeaders(config) });
+        const response = await authFetch(`${aiApiUrl(config, `/videos/${encodeURIComponent(taskId)}/content`)}?model=${encodeURIComponent(model)}`, { headers: aiHeaders(config) });
         if (!response.ok) throw new VideoRequestError(`视频内容下载失败：${response.status}`, task);
         const media = await uploadMediaFile(await response.blob(), "generated-video");
         return { ...task, url: media.url, video_url: media.url, storageKey: media.storageKey };
@@ -802,7 +803,7 @@ async function imageReferenceToFormValue(image: ReferenceImage) {
 
 async function mediaReferenceToFile(media: ReferenceVideo | ReferenceAudio) {
     const url = await resolveMediaUrl(media.storageKey, media.url);
-    const response = await fetch(url);
+    const response = await authFetch(url);
     if (!response.ok) throw new Error(`参考素材读取失败：${response.status}`);
     const blob = await response.blob();
     return new File([blob], media.name || "reference", { type: media.type || blob.type || "application/octet-stream" });
@@ -1215,7 +1216,7 @@ async function arkReferenceVideoUrl(video: ReferenceVideo) {
     const resolvedUrl = await resolveMediaUrl(video.storageKey, video.url);
     const publicUrl = publicHttpUrl(resolvedUrl) || publicHttpUrl(video.url);
     if (publicUrl) return publicUrl;
-    const response = await fetch(resolvedUrl || video.url).catch(() => null);
+    const response = await authFetch(resolvedUrl || video.url).catch(() => null);
     if (!response || !response.ok) throw new VideoRequestError("参考视频读取失败，请重新上传后再试");
     const blob = await response.blob();
     try {
@@ -1234,7 +1235,7 @@ async function arkReferenceAudioUrl(audio: ReferenceAudio) {
     const resolvedUrl = await resolveMediaUrl(audio.storageKey, audio.url);
     const publicUrl = publicHttpUrl(resolvedUrl) || publicHttpUrl(audio.url);
     if (publicUrl) return publicUrl;
-    const response = await fetch(resolvedUrl || audio.url).catch(() => null);
+    const response = await authFetch(resolvedUrl || audio.url).catch(() => null);
     if (!response || !response.ok) throw new VideoRequestError("参考音频读取失败，请重新上传后再试");
     const blob = await response.blob();
     const uploaded = await uploadArkReferenceToPublicUrl(blob, audio.name || `reference-${Date.now()}.mp3`, false).catch(() => "");
@@ -1290,7 +1291,7 @@ async function uploadReferenceToSelfHosted(blob: Blob, filename: string) {
     const token = useUserStore.getState().token;
     const formData = new FormData();
     formData.append("file", blob, filename);
-    const response = await fetch("/api/v1/media/references", {
+    const response = await authFetch("/api/v1/media/references", {
         method: "POST",
         headers: token ? { Authorization: `Bearer ${token}` } : {},
         body: formData,
@@ -1320,7 +1321,7 @@ async function mirrorPublicMediaUrl(url: string, filename: string) {
 async function postPublicMirror(body: FormData | string, contentType?: string) {
     const token = useUserStore.getState().token;
     if (!token) throw new Error("公共直链需要登录后使用");
-    const response = await fetch("/api/v1/media/public-mirror", {
+    const response = await authFetch("/api/v1/media/public-mirror", {
         method: "POST",
         headers: {
             Authorization: `Bearer ${token}`,
@@ -1437,7 +1438,7 @@ async function cacheProtectedGeminiVideo(config: AiConfig, model: string, task: 
     const url = task.video_url || task.url || "";
     if (!isGeminiConfig(config, model) || !isCompletedVideoStatus(task.status) || task.storageKey || !url) return task;
     const localTaskId = task.id || task.task_id || "";
-    const response = await fetch(
+    const response = await authFetch(
         usesAccountProxy(config) ? `${aiApiUrl(config, `/videos/${encodeURIComponent(localTaskId)}/content`)}?model=${encodeURIComponent(model)}` : url,
         { headers: usesAccountProxy(config) ? aiHeaders(config) : geminiDirectHeaders(config) },
     );
@@ -1504,7 +1505,7 @@ async function writeVideoAICallLog(config: AiConfig, model: string, endpoint: st
     const token = useUserStore.getState().token;
     if (!token) return;
     const channel = localChannelForActiveModel(config);
-    await fetch("/api/v1/ai-logs", {
+    await authFetch("/api/v1/ai-logs", {
         method: "POST",
         headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
         body: JSON.stringify({

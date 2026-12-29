@@ -2,8 +2,8 @@
 
 // 框选修改 —— 主流程编排（画笔版）
 // 用户用画笔涂抹多个区域，每块配文字描述，合成为一张「标记图」发给 image-2 编辑。
-// 标记图合成逻辑与「局部编辑」一致（验证可行）：
-//   原图铺底 → 半透明色 → destination-in 用 mask 裁剪 → destination-over 补回原图
+// 标记图合成：原图铺底，每个区域在自己的离屏图层上「半透明色 → destination-in 按 mask 裁剪」
+// 再叠回原图（不能直接在画布上 destination-in，否则后一个区域会把前面区域的高亮擦掉）。
 // 每个区域独立显色 + 大号数字编号（AI 依据数字编号对应 prompt 中的"标记区域 N"）。
 
 import type { MattingRect } from "@/lib/explode/segment-matting";
@@ -23,73 +23,163 @@ export type RectEditMarkerOptions = {
 
 const DEFAULT_REGION_COLORS = ["#f58220", "#2f80ff", "#e24b4a", "#1d9e75", "#854f0b", "#993556", "#185fa5", "#534ab7"];
 
-// 合成标记图：原图打底 + 每个区域按 mask 形状半透明高亮 + 大号数字编号
-export function buildMarkedReference(source: string, items: RectEditItem[], options: RectEditMarkerOptions): Promise<string> {
-    return new Promise((resolve, reject) => {
+// 标记图里的单个区域（已按目标像素尺寸解析好的选区）
+type MarkedRegionShape =
+    | { kind: "mask"; mask: HTMLCanvasElement; bounds: MattingRect }
+    | { kind: "rect"; rect: MattingRect; bounds: MattingRect };
+
+export type MarkedRegion = {
+    index: number;
+    color: string;
+    bounds: MattingRect;
+};
+
+// 合成标记图：原图打底 + 每个区域独立成层（半透明高亮 + 编号）再依次叠加。
+// 关键点：每个区域必须在自己的离屏图层里做 destination-in 裁剪，再 source-over 叠回原图。
+// 旧实现直接在画布上做 destination-in，后一个区域会把前面区域的高亮整块擦掉（多区域只剩最后一个可见）。
+export async function buildMarkedReference(source: string, items: RectEditItem[], options: RectEditMarkerOptions): Promise<string> {
+    const width = Math.max(1, Math.round(options.width));
+    const height = Math.max(1, Math.round(options.height));
+    const image = await loadMarkedReferenceImage(source);
+    const canvas = document.createElement("canvas");
+    canvas.width = width;
+    canvas.height = height;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) throw new Error("读取标记图失败");
+    ctx.drawImage(image, 0, 0, width, height);
+
+    const palette = options.regionColors && options.regionColors.length ? options.regionColors : DEFAULT_REGION_COLORS;
+    const regions: MarkedRegion[] = [];
+
+    items.forEach((item, index) => {
+        const color = palette[index % palette.length];
+        // 遮罩为空（没有笔迹）时退回 bbox；两者都没有就整项跳过，不画高亮也不画编号。
+        const shape = resolveRegionShape(item, width, height);
+        if (!shape) return;
+
+        const layer = document.createElement("canvas");
+        layer.width = width;
+        layer.height = height;
+        const layerCtx = layer.getContext("2d");
+        if (!layerCtx) return;
+
+        if (shape.kind === "mask") {
+            layerCtx.save();
+            layerCtx.fillStyle = hexWithAlpha(color, 0.45);
+            layerCtx.fillRect(0, 0, width, height);
+            layerCtx.globalCompositeOperation = "destination-in";
+            layerCtx.drawImage(shape.mask, 0, 0, width, height);
+            layerCtx.restore();
+            // 沿涂抹形状画实线轮廓，标出精确修改边界
+            drawMaskOutline(layerCtx, shape.mask, width, height, color);
+        } else {
+            layerCtx.save();
+            layerCtx.fillStyle = hexWithAlpha(color, 0.45);
+            layerCtx.fillRect(shape.rect.x, shape.rect.y, shape.rect.width, shape.rect.height);
+            layerCtx.strokeStyle = color;
+            layerCtx.lineWidth = Math.max(2, Math.round(Math.min(width, height) / 300));
+            layerCtx.setLineDash([6, 5]);
+            layerCtx.strokeRect(shape.rect.x, shape.rect.y, shape.rect.width, shape.rect.height);
+            layerCtx.restore();
+        }
+
+        ctx.drawImage(layer, 0, 0);
+        regions.push({ index, color, bounds: shape.bounds });
+    });
+
+    // 一个区域都没画出来（遮罩为空且没有 bbox）时直接报错：
+    // 否则会返回一张没有任何高亮的原图，模型却被告知「修改高亮区域」，只会悄悄生成错图。
+    if (!regions.length) throw new Error("没有可修改的区域：请先在画面上涂抹要处理的位置");
+
+    // 统一画大号数字编号（画在所有色块之上，保证可见）；编号沿用条目在 items 中的位置（与 prompt 的「标记区域 N」一致）
+    regions.forEach((region) => {
+        drawRegionNumber(ctx, region.color, String(region.index + 1), region.bounds, width, height);
+    });
+
+    return canvas.toDataURL("image/png");
+}
+
+function loadMarkedReferenceImage(source: string) {
+    return new Promise<HTMLImageElement>((resolve, reject) => {
         const image = new Image();
         image.crossOrigin = "anonymous";
-        image.onload = () => {
-            const canvas = document.createElement("canvas");
-            canvas.width = options.width;
-            canvas.height = options.height;
-            const ctx = canvas.getContext("2d");
-            if (!ctx) return reject(new Error("读取标记图失败"));
-            ctx.drawImage(image, 0, 0, options.width, options.height);
-
-            items.forEach((item, index) => {
-                const color = (options.regionColors || DEFAULT_REGION_COLORS)[index % (options.regionColors || DEFAULT_REGION_COLORS).length];
-                const hasMask = Boolean(item.maskCanvas && item.maskCanvas.width > 0 && item.maskCanvas.height > 0);
-
-                if (hasMask) {
-                    // 与局部编辑一致的合成：先铺半透明色，再用 mask 裁剪，最后补回原图底
-                    const maskCanvas = item.maskCanvas!;
-                    // 把用户尺寸的 mask 精确缩放到标记图尺寸（避免坐标错位）
-                    const scaledMask = document.createElement("canvas");
-                    scaledMask.width = options.width;
-                    scaledMask.height = options.height;
-                    const smCtx = scaledMask.getContext("2d");
-                    if (smCtx) {
-                        smCtx.imageSmoothingEnabled = true;
-                        smCtx.drawImage(maskCanvas, 0, 0, options.width, options.height);
-                    }
-                    ctx.save();
-                    ctx.globalCompositeOperation = "source-over";
-                    ctx.fillStyle = hexWithAlpha(color, 0.45);
-                    ctx.fillRect(0, 0, options.width, options.height);
-                    ctx.globalCompositeOperation = "destination-in";
-                    ctx.drawImage(scaledMask, 0, 0);
-                    ctx.globalCompositeOperation = "destination-over";
-                    ctx.drawImage(image, 0, 0, options.width, options.height);
-                    ctx.globalCompositeOperation = "source-over";
-                    // 沿涂抹形状画实线轮廓，标出精确修改边界
-                    drawMaskOutline(ctx, scaledMask, options.width, options.height, color);
-                    ctx.restore();
-                } else {
-                    const rect = normalizeRect(item.bbox!, options.width, options.height);
-                    ctx.save();
-                    ctx.fillStyle = hexWithAlpha(color, 0.45);
-                    ctx.fillRect(rect.x, rect.y, rect.width, rect.height);
-                    ctx.strokeStyle = color;
-                    ctx.lineWidth = Math.max(2, Math.round(Math.min(options.width, options.height) / 300));
-                    ctx.setLineDash([6, 5]);
-                    ctx.strokeRect(rect.x, rect.y, rect.width, rect.height);
-                    ctx.restore();
-                }
-            });
-
-            // 统一画大号数字编号（画在所有色块之上，保证可见）
-            items.forEach((item, index) => {
-                const color = (options.regionColors || DEFAULT_REGION_COLORS)[index % (options.regionColors || DEFAULT_REGION_COLORS).length];
-                const rect = item.maskCanvas && item.maskCanvas.width > 0 ? maskBoundsRectScaled(item.maskCanvas, options.width / item.maskCanvas.width, options.height / item.maskCanvas.height) : normalizeRect(item.bbox!, options.width, options.height);
-                drawRegionNumber(ctx, color, String(index + 1), rect, options.width, options.height);
-            });
-
-            resolve(canvas.toDataURL("image/png"));
-        };
+        image.onload = () => resolve(image);
         image.onerror = () => reject(new Error("读取原图失败"));
-        const src = source.startsWith("data:") || source.startsWith("blob:") ? source : source;
-        image.src = src;
+        image.src = source;
     });
+}
+
+// 解析单个条目的选区（目标图像素坐标）：
+//   1) 遮罩有笔迹 → 缩放到目标尺寸后按 alpha 取包围盒
+//   2) 遮罩为空 / 没有遮罩 → 退回归一化 bbox
+//   3) 都没有 → null（调用方跳过该条目）
+function resolveRegionShape(item: RectEditItem, width: number, height: number): MarkedRegionShape | null {
+    const mask = item.maskCanvas;
+    if (mask && mask.width > 0 && mask.height > 0) {
+        const scaled = document.createElement("canvas");
+        scaled.width = width;
+        scaled.height = height;
+        const scaledCtx = scaled.getContext("2d");
+        if (scaledCtx) {
+            scaledCtx.imageSmoothingEnabled = true;
+            scaledCtx.drawImage(mask, 0, 0, width, height);
+            const bounds = measureMaskBounds(scaled);
+            if (bounds) return { kind: "mask", mask: scaled, bounds };
+        }
+        // 空遮罩：没有可高亮的像素，继续尝试 bbox，避免整项消失/编号跑到左上角。
+    }
+    const rect = normalizeRegionRect(item.bbox, width, height);
+    if (rect) return { kind: "rect", rect, bounds: rect };
+    return null;
+}
+
+// 计算遮罩里有笔迹像素的包围盒（遮罩自身像素坐标）；没有任何 alpha > 阈值 的像素时返回 null。
+export function measureMaskBounds(maskCanvas: HTMLCanvasElement): MattingRect | null {
+    const { width, height } = maskCanvas;
+    if (!width || !height) return null;
+    const ctx = maskCanvas.getContext("2d");
+    if (!ctx) return null;
+    let data: Uint8ClampedArray;
+    try {
+        data = ctx.getImageData(0, 0, width, height).data;
+    } catch {
+        return null;
+    }
+    let minX = width;
+    let minY = height;
+    let maxX = -1;
+    let maxY = -1;
+    for (let y = 0; y < height; y += 1) {
+        const rowOffset = y * width * 4;
+        for (let x = 0; x < width; x += 1) {
+            if (data[rowOffset + x * 4 + 3] > MASK_ALPHA_THRESHOLD) {
+                if (x < minX) minX = x;
+                if (x > maxX) maxX = x;
+                if (y < minY) minY = y;
+                if (y > maxY) maxY = y;
+            }
+        }
+    }
+    if (maxX < minX || maxY < minY) return null;
+    return { x: minX, y: minY, width: maxX - minX + 1, height: maxY - minY + 1 };
+}
+
+const MASK_ALPHA_THRESHOLD = 8;
+
+// 归一化 bbox（0~1）→ 目标图像素矩形；bbox 缺失/非法/退化为零面积时返回 null。
+export function normalizeRegionRect(bbox: MattingRect | undefined, width: number, height: number): MattingRect | null {
+    if (!bbox) return null;
+    const values = [bbox.x, bbox.y, bbox.width, bbox.height];
+    if (!values.every((value) => Number.isFinite(value))) return null;
+    if (bbox.width <= 0 || bbox.height <= 0) return null;
+    const x = clamp(bbox.x, 0, 1) * width;
+    const y = clamp(bbox.y, 0, 1) * height;
+    const w = clamp(bbox.width, 0.02, 1) * width;
+    const h = clamp(bbox.height, 0.02, 1) * height;
+    const rectWidth = Math.min(w, width - x);
+    const rectHeight = Math.min(h, height - y);
+    if (rectWidth < 1 || rectHeight < 1) return null;
+    return { x, y, width: rectWidth, height: rectHeight };
 }
 
 // 在区域左上角画大号编号（彩色底 + 白字 + 白描边，确保 AI 可见可读）
@@ -122,11 +212,13 @@ function drawRegionNumber(ctx: CanvasRenderingContext2D, color: string, label: s
 // 不用"数字 N 对区域 N"的抽象映射，直接用「颜色名 + 编号」双锚定：
 // 每个区域是什么颜色我明确告诉模型（颜色视觉识别比读数字可靠得多），
 // 编号仅作为辅助区分。
-export function buildRectEditPrompt(items: RectEditItem[]): string {
+// marked[i] 表示第 i 个条目在标记图里真的画出来了（见 isRectEditItemMarked）；
+// 没画出来的条目不写进 prompt，避免模型去找一个图上根本不存在的编号 / 颜色区域。
+export function buildRectEditPrompt(items: RectEditItem[], marked?: boolean[]): string {
     const regionLines = items
-        .slice()
-        .sort((a, b) => orderIndex(a.id, items) - orderIndex(b.id, items))
-        .map((item, index) => {
+        .map((item, index) => ({ item, index }))
+        .filter(({ index }) => !marked || marked[index])
+        .map(({ item, index }) => {
             const colorName = regionColorName(index % REGION_COLOR_NAMES.length);
             const prompt = item.prompt.trim();
             return `${colorName}区域（编号${index + 1}标记处）：${prompt}`;
@@ -150,52 +242,12 @@ function regionColorName(index: number): string {
     return REGION_COLOR_NAMES[index % REGION_COLOR_NAMES.length];
 }
 
-function orderIndex(id: string, items: RectEditItem[]): number {
-    const i = items.findIndex((item) => item.id === id);
-    return i < 0 ? 0 : i;
-}
-
-function normalizeRect(bbox: MattingRect, width: number, height: number): MattingRect {
-    const x = clamp(bbox.x, 0, 1) * width;
-    const y = clamp(bbox.y, 0, 1) * height;
-    const w = clamp(bbox.width, 0.02, 1) * width;
-    const h = clamp(bbox.height, 0.02, 1) * height;
-    return { x, y, width: Math.min(w, width - x), height: Math.min(h, height - y) };
-}
-
-// 从涂抹 mask（原图尺寸像素）计算非空像素包围盒（像素坐标）
-function maskBoundsRect(maskCanvas: HTMLCanvasElement): MattingRect {
-    return maskBoundsRectScaled(maskCanvas, 1, 1);
-}
-
-// 从涂抹 mask 计算包围盒，并按缩放因子映射到标记图坐标
-function maskBoundsRectScaled(maskCanvas: HTMLCanvasElement, scaleX: number, scaleY: number): MattingRect {
-    const ctx = maskCanvas.getContext("2d");
-    const { width, height } = maskCanvas;
-    if (!ctx || !width || !height) return { x: 0, y: 0, width: 0, height: 0 };
-    const data = ctx.getImageData(0, 0, width, height).data;
-    let minX = width;
-    let minY = height;
-    let maxX = 0;
-    let maxY = 0;
-    for (let y = 0; y < height; y += 1) {
-        for (let x = 0; x < width; x += 1) {
-            const idx = (y * width + x) * 4 + 3;
-            if (data[idx] > 8) {
-                if (x < minX) minX = x;
-                if (x > maxX) maxX = x;
-                if (y < minY) minY = y;
-                if (y > maxY) maxY = y;
-            }
-        }
-    }
-    if (maxX < minX || maxY < minY) return { x: 0, y: 0, width: 0, height: 0 };
-    return {
-        x: minX * scaleX,
-        y: minY * scaleY,
-        width: (maxX - minX) * scaleX,
-        height: (maxY - minY) * scaleY,
-    };
+// 该条目在标记图里是否会被画出来：遮罩有笔迹，或者有合法的 bbox（与 resolveRegionShape 的判定保持一致）。
+// 调用方用它在拼 prompt 时跳过画不出来的条目，保证 prompt 里的编号/颜色与图上标记一一对应。
+export function isRectEditItemMarked(item: RectEditItem): boolean {
+    if (item.maskCanvas && measureMaskBounds(item.maskCanvas)) return true;
+    const bbox = item.bbox;
+    return Boolean(bbox && [bbox.x, bbox.y, bbox.width, bbox.height].every((value) => Number.isFinite(value)) && bbox.width > 0 && bbox.height > 0);
 }
 
 function clamp(value: number, min: number, max: number) {
@@ -211,24 +263,18 @@ function hexWithAlpha(hex: string, alpha: number): string {
     return `rgba(${r}, ${g}, ${b}, ${alpha})`;
 }
 
-// 沿涂抹 mask 边缘画细实线轮廓（让模型知道修改范围是笔迹形状本身）
+// 沿涂抹 mask 边缘画细实线轮廓（让模型知道修改范围是笔迹形状本身）。
+// maskCanvas 必须已经是目标像素尺寸（resolveRegionShape 里缩放好的那份）。
 function drawMaskOutline(ctx: CanvasRenderingContext2D, maskCanvas: HTMLCanvasElement, targetWidth: number, targetHeight: number, color: string) {
-    const src = document.createElement("canvas");
-    src.width = maskCanvas.width;
-    src.height = maskCanvas.height;
-    const srcCtx = src.getContext("2d");
-    if (!srcCtx) return;
-    srcCtx.drawImage(maskCanvas, 0, 0);
-
-    const scaled = document.createElement("canvas");
-    scaled.width = targetWidth;
-    scaled.height = targetHeight;
-    const scaledCtx = scaled.getContext("2d");
-    if (!scaledCtx) return;
-    scaledCtx.imageSmoothingEnabled = true;
-    scaledCtx.drawImage(src, 0, 0, targetWidth, targetHeight);
-
-    const data = scaledCtx.getImageData(0, 0, targetWidth, targetHeight).data;
+    const maskCtx = maskCanvas.getContext("2d");
+    if (!maskCtx || maskCanvas.width !== targetWidth || maskCanvas.height !== targetHeight) return;
+    let data: Uint8ClampedArray;
+    try {
+        data = maskCtx.getImageData(0, 0, targetWidth, targetHeight).data;
+    } catch {
+        return;
+    }
+    const alphaAt = (x: number, y: number) => data[(y * targetWidth + x) * 4 + 3];
     const step = Math.max(1, Math.round(Math.max(targetWidth, targetHeight) / 900));
     ctx.save();
     ctx.strokeStyle = color;
@@ -236,9 +282,12 @@ function drawMaskOutline(ctx: CanvasRenderingContext2D, maskCanvas: HTMLCanvasEl
     ctx.beginPath();
     for (let y = step; y < targetHeight - step; y += step) {
         for (let x = step; x < targetWidth - step; x += step) {
-            const idx = (y * targetWidth + x) * 4 + 3;
-            if (data[idx] <= 8) continue;
-            const isEdge = data[((y - step) * targetWidth + x) * 4 + 3] <= 8 || data[((y + step) * targetWidth + x) * 4 + 3] <= 8 || data[(y * targetWidth + x - step) * 4 + 3] <= 8 || data[(y * targetWidth + x + step) * 4 + 3] <= 8;
+            if (alphaAt(x, y) <= MASK_ALPHA_THRESHOLD) continue;
+            const isEdge =
+                alphaAt(x - step, y) <= MASK_ALPHA_THRESHOLD ||
+                alphaAt(x + step, y) <= MASK_ALPHA_THRESHOLD ||
+                alphaAt(x, y - step) <= MASK_ALPHA_THRESHOLD ||
+                alphaAt(x, y + step) <= MASK_ALPHA_THRESHOLD;
             if (isEdge) ctx.rect(x, y, step, step);
         }
     }

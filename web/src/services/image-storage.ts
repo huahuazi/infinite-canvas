@@ -7,6 +7,7 @@ import { createImageThumbnail } from "@/lib/image-thumbnail";
 import { readImageMeta } from "@/lib/image-utils";
 import { deleteAnonymousStorageFile, uploadAnonymousStorageFile } from "@/services/anonymous-storage";
 import { apiGet } from "@/services/api/request";
+import { authFetch } from "@/services/http-runner";
 import { useUserStore } from "@/stores/use-user-store";
 
 export type UploadedImage = {
@@ -176,7 +177,7 @@ export async function uploadRemoteImageToServer(url: string, filename: string): 
     const formData = new FormData();
     formData.append("file", blob, filename || "image-" + nanoid() + "." + imageExtension(blob.type));
     if (userProvider) formData.append("provider", JSON.stringify(toProviderPayload(userProvider)));
-    const uploadResponse = await fetch("/api/v1/files", { method: "POST", headers: { Authorization: "Bearer " + token }, body: formData });
+    const uploadResponse = await authFetch("/api/v1/files", { method: "POST", headers: { Authorization: "Bearer " + token }, body: formData }, { token });
     const payload = (await uploadResponse.json().catch(() => null)) as { code?: number; msg?: string; data?: UploadedImage } | null;
     if (!uploadResponse.ok || payload?.code !== 0 || !payload.data) throw new Error(payload?.msg || "服务端图片上传失败");
     const meta = await readImageMeta(payload.data.url);
@@ -308,7 +309,7 @@ async function maybeUploadImageToServer(blob: Blob): Promise<UploadedImage | nul
     const formData = new FormData();
     formData.append("file", blob, `image-${nanoid()}.${imageExtension(blob.type)}`);
     if (userProvider) formData.append("provider", JSON.stringify(toProviderPayload(userProvider)));
-    const response = await fetch("/api/v1/files", { method: "POST", headers: { Authorization: `Bearer ${token}` }, body: formData });
+    const response = await authFetch("/api/v1/files", { method: "POST", headers: { Authorization: `Bearer ${token}` }, body: formData }, { token });
     const payload = (await response.json().catch(() => null)) as { code?: number; msg?: string; data?: UploadedImage } | null;
     if (!response.ok || payload?.code !== 0 || !payload.data) {
         if (!canUseGlobalProvider) return null;
@@ -372,6 +373,10 @@ export async function imageToDataUrl(image: { url?: string; dataUrl?: string; st
         localUrl,
         resolvedUrl,
         serverObjectId && !directGuestObject ? `/api/files/${encodeURIComponent(serverObjectId)}/content` : "",
+        // 会话内的 blob: 地址（刚上传 / 刚编辑过的图）放在稳定地址之后当兜底：
+        // 以前直接把它们过滤掉，只剩 blob 地址的引用会得到空字符串，请求悄无声息地丢掉参考图。
+        image.dataUrl?.startsWith("blob:") ? image.dataUrl : "",
+        image.url?.startsWith("blob:") ? image.url : "",
     ].filter((url, index, list): url is string => Boolean(url) && list.indexOf(url) === index);
     if (!urls.length) return "";
     let lastError = "";
@@ -564,11 +569,11 @@ async function deleteServerImage(storageKey: string) {
         await store.removeItem(storageKey);
         return;
     }
-    const response = await fetch(`/api/v1/files/${encodeURIComponent(id)}`, {
+    const response = await authFetch(`/api/v1/files/${encodeURIComponent(id)}`, {
         method: "DELETE",
         headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
         body: JSON.stringify(provider ? { provider: toProviderPayload(provider) } : {}),
-    });
+    }, { token });
     const payload = (await response.json().catch(() => null)) as { code?: number; msg?: string } | null;
     if (!response.ok || payload?.code !== 0) throw new Error(payload?.msg || "删除服务端图片失败");
 }

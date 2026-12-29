@@ -1,6 +1,6 @@
 {
     "name": "infinite-canvas",
-    "version": "0.11.6",
+    "version": "0.12.0",
     "private": true,
     "type": "module",
     "scripts": {
@@ -8,7 +8,8 @@
         "build": "next build",
         "start": "next start",
         "format": "prettier --write .",
-        "format:check": "prettier --check ."
+        "format:check": "prettier --check .",
+        "test:canvas": "node --import ./tests/support/alias-hooks.mjs --test tests/*.test.mjs"
     },
     "dependencies": {
         "@ant-design/icons": "^6.1.1",

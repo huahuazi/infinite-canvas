@@ -53,11 +53,14 @@ export type ExplodeResult = {
     usedInpaint: boolean;
     occludedCount: number;
     backgroundNode?: CanvasNodeData;
+    // 没能准备好的任务说明（例如背景补全准备失败）：调用方应提示用户，而不是当作一切正常
+    warnings: string[];
 };
 
 export async function explodeImageNodeAi(request: ExplodeRequest): Promise<ExplodeResult> {
     const { source, elements, config, naturalWidth, naturalHeight, onProgress } = request;
     const prepared: PreparedExplodeTask[] = [];
+    const warnings: string[] = [];
 
     // 编辑链路配置：透明 PNG 输出
     const editConfig: AiConfig & { seedIndex?: number; seedCount?: number } = {
@@ -72,7 +75,15 @@ export async function explodeImageNodeAi(request: ExplodeRequest): Promise<Explo
         onProgress?.(`正在准备元素 ${i + 1}/${elements.length}：${element.name}`);
 
         const name = element.name || `元素${i + 1}`;
-        const markedReference = await buildMarkedReference(toDataUrl(source), [{ id: name, maskCanvas: element.maskCanvas, prompt: "" }], { width: naturalWidth, height: naturalHeight });
+        // 单个元素标记图合成失败（没有有效选区 / 原图读不出来）时跳过该元素并记录警告，
+        // 不让一个坏选区拖垮整次爆炸，也不能静默地少生成一张。
+        let markedReference = "";
+        try {
+            markedReference = await buildMarkedReference(toDataUrl(source), [{ id: name, maskCanvas: element.maskCanvas, prompt: "" }], { width: naturalWidth, height: naturalHeight });
+        } catch (error) {
+            warnings.push(`元素「${name}」缺少有效的涂抹区域，已跳过（${error instanceof Error ? error.message : "标记图合成失败"}）`);
+            continue;
+        }
 
         const prompt = [
             "参考图中被彩色高亮覆盖的区域是需要提取的元素。",
@@ -120,10 +131,11 @@ export async function explodeImageNodeAi(request: ExplodeRequest): Promise<Explo
             });
         } catch (error) {
             console.warn("[explode-ai] 背景补全任务准备失败（不影响元素任务）", error);
+            warnings.push(`背景补全任务准备失败：${error instanceof Error ? error.message : "标记图合成失败"}`);
         }
     }
 
-    return { prepared, childNodes: [], usedInpaint: prepared.length > 0, occludedCount: 0 };
+    return { prepared, childNodes: [], usedInpaint: prepared.length > 0, occludedCount: 0, warnings };
 }
 
 export const explodeImageNode = explodeImageNodeAi;

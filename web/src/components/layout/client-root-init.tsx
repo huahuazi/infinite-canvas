@@ -6,6 +6,7 @@ import { usePathname } from "next/navigation";
 import { App } from "antd";
 
 import { fetchUserConfig } from "@/services/api/user-config";
+import { onSessionExpired } from "@/services/http-runner";
 import { defaultUserStorageProvider, defaultUserWebDAVStorageProvider, saveUserStorageProvider, saveUserWebDAVStorageProvider } from "@/services/image-storage";
 import { useConfigStore, type AiConfig } from "@/stores/use-config-store";
 import { useUserStore } from "@/stores/use-user-store";
@@ -32,6 +33,16 @@ export function ClientRootInit({ children }: { children: ReactNode }) {
     useEffect(() => {
         if (!isLoginPage) void hydrateUser();
     }, [hydrateUser, isLoginPage]);
+
+    useEffect(() => {
+        // 会话失效由共享请求执行器去重后通知一次：提示并跳登录，避免并发 401 重复弹窗 / 重复跳转。
+        return onSessionExpired(({ message: expiredMessage }) => {
+            message.warning(expiredMessage || "登录状态已失效，请重新登录");
+            if (isLoginPage || typeof window === "undefined") return;
+            const redirect = `${window.location.pathname}${window.location.search}`;
+            window.location.assign(`/login?redirect=${encodeURIComponent(redirect)}`);
+        });
+    }, [isLoginPage, message]);
 
     useEffect(() => {
         if (!token || user?.role !== "admin" || adminRemoteTokenRef.current === token) return;

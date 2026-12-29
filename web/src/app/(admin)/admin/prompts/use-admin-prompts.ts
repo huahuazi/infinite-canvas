@@ -14,7 +14,6 @@ export function useAdminPrompts() {
     const { message } = App.useApp();
     const queryClient = useQueryClient();
     const token = useUserStore((state) => state.token);
-    const clearSession = useUserStore((state) => state.clearSession);
     const [keyword, setKeyword] = useState("");
     const [category, setCategory] = useState("");
     const [tag, setTag] = useState<string[]>([]);
@@ -145,8 +144,7 @@ export function useAdminPrompts() {
         if (!error) return;
         const errorMessage = error instanceof Error ? error.message : "读取提示词失败";
         message.error(errorMessage);
-        if (errorMessage.includes("未登录") || errorMessage.includes("权限不足") || errorMessage.includes("登录状态无效")) clearSession();
-    }, [categoriesQuery.error, clearSession, message, promptsQuery.error]);
+    }, [categoriesQuery.error, message, promptsQuery.error]);
 
     const updateFilters = (next: Partial<{ keyword: string; category: string; tag: string[]; page: number; pageSize: number }>) => {
         const queryState = { keyword, category, tag, page, pageSize, ...next };

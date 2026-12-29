@@ -1,15 +1,18 @@
 "use client";
 
+import { useRef } from "react";
 import { Check, Download, Pencil, Trash2, X } from "lucide-react";
 import { useRouter } from "next/navigation";
-import { Button, Input } from "antd";
+import { App, Button, Input } from "antd";
 
 import { useCanvasStore, type CanvasProject } from "../stores/use-canvas-store";
 import { useCanvasUiStore } from "../stores/use-canvas-ui-store";
 import { exportCanvasProjects } from "../utils/canvas-export";
 
 export function CanvasProjectCard({ project }: { project: CanvasProject }) {
+    const { message } = App.useApp();
     const router = useRouter();
+    const exportingRef = useRef(false);
     const renameProject = useCanvasStore((state) => state.renameProject);
     const selectedIds = useCanvasUiStore((state) => state.selectedProjectIds);
     const editingId = useCanvasUiStore((state) => state.editingProjectId);
@@ -25,6 +28,27 @@ export function CanvasProjectCard({ project }: { project: CanvasProject }) {
     const saveTitle = () => {
         renameProject(project.id, editingTitle);
         stopEditing();
+    };
+    // 导出走带进度的 loading（同一 key 原地更新文案）：
+    // 大画布收集素材要一段时间，没反馈会让人以为按钮没生效、反复点击。
+    const exportProject = async () => {
+        if (exportingRef.current) return;
+        exportingRef.current = true;
+        const key = `canvas-export-${project.id}`;
+        message.loading({ content: "正在准备导出…", key, duration: 0 });
+        try {
+            const result = await exportCanvasProjects([project], project.title || "无限画布", {
+                onProgress: ({ processedFiles, totalFiles, projectTitle }) => {
+                    message.loading({ content: `正在打包「${projectTitle || project.title}」：${processedFiles}/${totalFiles} 个素材`, key, duration: 0 });
+                },
+            });
+            if (result.missing.length) message.warning({ content: `已导出，但有 ${result.missing.length} 个素材文件在本地已丢失，未打入压缩包`, key, duration: 4 });
+            else message.success({ content: `已导出 ${result.fileCount} 个素材`, key, duration: 2 });
+        } catch (error) {
+            message.error({ content: error instanceof Error ? error.message : "导出失败", key, duration: 4 });
+        } finally {
+            exportingRef.current = false;
+        }
     };
 
     return (
@@ -66,7 +90,7 @@ export function CanvasProjectCard({ project }: { project: CanvasProject }) {
                         </>
                     ) : (
                         <>
-                            <Button type="text" size="small" shape="circle" icon={<Download className="size-4" />} onClick={() => void exportCanvasProjects([project], project.title || "无限画布")} aria-label="导出" />
+                            <Button type="text" size="small" shape="circle" icon={<Download className="size-4" />} onClick={() => void exportProject()} aria-label="导出" />
                             <Button type="text" size="small" shape="circle" icon={<Pencil className="size-4" />} onClick={() => startEditing(project.id, project.title)} aria-label="重命名" />
                             <Button type="text" size="small" shape="circle" icon={<Trash2 className="size-4" />} onClick={() => setDeleteIds([project.id])} aria-label="删除" />
                         </>

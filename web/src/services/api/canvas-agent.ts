@@ -2,6 +2,7 @@ import { mimoTextModels } from "@/lib/mimo-tts";
 import { dataUrlToGeminiInlineData, geminiActionUrl, geminiDirectHeaders, geminiErrorMessage, isGeminiConfig } from "@/lib/gemini";
 import { aiApiUrl, aiHeaders, refreshRemoteUser } from "@/services/api/image";
 import { imageToDataUrl } from "@/services/image-storage";
+import { authFetch } from "@/services/http-runner";
 import { localChannelForActiveModel, type AiConfig } from "@/stores/use-config-store";
 import type { CanvasAgentProtocolMessage, CanvasAgentToolCall } from "@/app/(user)/canvas/types";
 import type { CanvasAgentToolDefinition } from "@/app/(user)/canvas/agent/canvas-agent-tools";
@@ -107,7 +108,7 @@ async function requestCompletion(config: AiConfig, systemPrompt: string, message
         body.tool_choice = "auto";
     }
 
-    const response = await fetch(aiApiUrl(config, "/chat/completions"), {
+    const response = await authFetch(aiApiUrl(config, "/chat/completions"), {
         method: "POST",
         headers: aiHeaders(config, "application/json"),
         body: JSON.stringify(body),
@@ -161,7 +162,14 @@ async function requestGeminiCompletion(config: AiConfig, systemPrompt: string, m
         }));
         return { role: "user", parts };
     }));
-    const extraSystemParts = messages.filter((message) => message.role === "system").flatMap((message) => typeof message.content === "string" ? [{ text: message.content }] : message.content.flatMap((part) => part.type === "text" ? [{ text: part.text }] : []));
+    const extraSystemParts = messages
+        .filter((message) => message.role === "system")
+        .flatMap((message) => {
+            if (typeof message.content === "string") return [{ text: message.content }];
+            // assistant 分支的 content 是可选字段；非字符串时只接受数组，避免 undefined.flatMap 崩。
+            if (!Array.isArray(message.content)) return [];
+            return message.content.flatMap((part) => (part.type === "text" ? [{ text: part.text }] : []));
+        });
     const body = {
         model: config.model,
         stream: false,
@@ -172,7 +180,7 @@ async function requestGeminiCompletion(config: AiConfig, systemPrompt: string, m
     const proxy = Boolean(aiApiUrl(config, "/chat/completions").startsWith("/api/"));
     const channel = localChannelForActiveModel(config);
     const { model: _model, stream: _stream, ...nativeBody } = body;
-    const response = await fetch(proxy ? aiApiUrl(config, "/chat/completions") : geminiActionUrl(channel?.baseUrl || config.baseUrl, config.model, "generateContent"), {
+    const response = await authFetch(proxy ? aiApiUrl(config, "/chat/completions") : geminiActionUrl(channel?.baseUrl || config.baseUrl, config.model, "generateContent"), {
         method: "POST",
         headers: proxy ? aiHeaders(config, "application/json") : geminiDirectHeaders(config),
         body: JSON.stringify(proxy ? body : nativeBody),
